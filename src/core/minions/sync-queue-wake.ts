@@ -60,7 +60,8 @@ export function isSyncWakePayload(payload: string, queue: string): boolean {
   } catch { return false; }
 }
 
-async function listenSql(engine: BrainEngine, reason: SyncQueueWakeChoice['reason']): Promise<ListenSql> {
+/** The client a verified LISTEN runs on: the direct route's pool when that is the reason, the engine's own pool otherwise. Shared with persistence/consumer-wake.ts. */
+export async function listenSql(engine: BrainEngine, reason: SyncQueueWakeChoice['reason']): Promise<ListenSql> {
   const routed = engine as RoutedEngine;
   if (reason === 'direct_route' && routed.connectionManager) return await routed.connectionManager.ddl() as ListenSql;
   return routed.sql as ListenSql;

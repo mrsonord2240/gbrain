@@ -8,7 +8,7 @@
  *   await queue.prune({ olderThan: new Date(Date.now() - 30 * 86400000) });
  */
 
-import { APPLICATION_AUTHORITY, LEGACY_AUTHORITY_COLUMN, assertNoUnreviewedJobs, authorizeJobExecution, currentSubmissionAuthority, parseSubmissionAuthority, type SubmissionAuthority } from './submission-authority.ts';
+import { APPLICATION_AUTHORITY, LEGACY_AUTHORITY_COLUMN, UnreviewedJobsGate, authorizeJobExecution, currentSubmissionAuthority, parseSubmissionAuthority, type SubmissionAuthority } from './submission-authority.ts';
 import type { BrainEngine } from '../engine.ts';
 import type {
   MinionJob, MinionJobInput, MinionJobStatus, InboxMessage, TokenUpdate,
@@ -195,10 +195,12 @@ function overdueSuspectSql(mark: string, waitMs: string): string {
 export class MinionQueue {
   readonly maxSpawnDepth: number;
   readonly maxAttachmentBytes: number;
+  private readonly unreviewedGate: UnreviewedJobsGate;
 
   constructor(private engine: BrainEngine, opts: MinionQueueOpts = {}) {
     this.maxSpawnDepth = opts.maxSpawnDepth ?? DEFAULT_MAX_SPAWN_DEPTH;
     this.maxAttachmentBytes = opts.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+    this.unreviewedGate = new UnreviewedJobsGate(engine, opts.authorityGateTtlMs ?? 0);
   }
 
   /** Verify minion_jobs table exists (migration v5+). Call before first operation. */
@@ -892,7 +894,7 @@ export class MinionQueue {
     reason?: string;
     maxQueues?: number;
   } = {}): Promise<PrivateQueueRecoveryResult> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     const result: PrivateQueueRecoveryResult = {
       scanned_queues: 0,
       cancelled_queues: 0,
@@ -1159,7 +1161,7 @@ export class MinionQueue {
    * (the channel where the notice prints); this method just sweeps.
    */
   async handleWaitingTTL(opts?: { maxPerTick?: number }): Promise<{ cancelled: number; by_name: Record<string, number> }> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     const maxPerTick = Math.max(1, Math.floor(opts?.maxPerTick ?? 500));
     const ttlNames = await resolveTtlNames(this.engine);
     const by_name: Record<string, number> = {};
@@ -1462,7 +1464,7 @@ export class MinionQueue {
    *  `excludeNames`: skip these job names (the worker's long-job lane reservation, lanes.ts). */
   async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[], opts: { excludeWatchdogSuspects?: boolean; suspectWaitMs?: number; excludeNames?: string[] } = {}): Promise<MinionJob | null> {
     if (registeredNames.length === 0) return null;
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
 
     // Direct (session-mode) pool: claim opens the lock that renewLock then
     // heartbeats. Both must live on a connection the transaction-mode pooler
@@ -1545,7 +1547,7 @@ export class MinionQueue {
    * but will be caught the next one (after re-claim). Never double-handled.
    */
   async handleTimeouts(): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     return this.engine.transaction(async (tx) => {
       // #1737: count the timed-out run as a spent attempt (terminal, no retry).
       // Safe against double-count: the worker sweep runs handleStalled ->
@@ -1685,7 +1687,7 @@ export class MinionQueue {
    *   timeout_ms null  -> 2 * lockDurationMs * max_stalled
    */
   async handleWallClockTimeouts(lockDurationMs: number): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     return this.engine.transaction(async (tx) => {
       // W0 (D5.12): same parents-first discover/lock/kill shape as
       // handleTimeouts; shared tail in killJobs().
@@ -2149,9 +2151,20 @@ export class MinionQueue {
     }
   }
 
+  /**
+   * Whether any row the periodic sweeps act on exists: `active` (stalls, timeouts, wall-clock, drain-lease beacons),
+   * `waiting` (waiting-TTL) or `waiting-children` (the stranded-parent backstop). False means every sweep would find
+   * nothing, so an idle worker asks this once instead of running them (egress).
+   */
+  async hasSweepableJobs(): Promise<boolean> {
+    const [row] = await this.engine.executeRaw<{ live: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM minion_jobs WHERE status IN ('active', 'waiting', 'waiting-children')) AS live`);
+    return row?.live !== false;
+  }
+
   /** Promote delayed jobs whose delay_until has passed. Returns promoted jobs. */
   async promoteDelayed(): Promise<MinionJob[]> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     const rows = await this.lockRetry(() => this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'waiting', delay_until = NULL,
         started_at = NULL,
@@ -2164,7 +2177,7 @@ export class MinionQueue {
 
   /** Detect and handle stalled jobs. Single CTE, no off-by-one. Returns affected jobs. */
   async handleStalled(graceMsOverride?: number): Promise<{ requeued: MinionJob[]; dead: MinionJob[] }> {
-    await assertNoUnreviewedJobs(this.engine);
+    await this.unreviewedGate.assert();
     // W0 fix-wave (Tier-1 #4): the dead-letter branch previously emitted NO
     // child_done and never unblocked aggregator parents — a child that died
     // via max-stall stranded its parent in 'waiting-children' forever (the

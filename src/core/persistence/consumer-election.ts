@@ -49,6 +49,7 @@ import {
 import { DEFAULT_PREPARATION_POLICY } from './preparation-budget.ts';
 import { consumerConnectionRoute, consumerStatementEngine } from './consumer-lane.ts';
 import { readWriteSwitchSnapshot } from './switches.ts';
+import { notifyConsumerWake } from './consumer-wake.ts';
 
 export type ConsumerMode = 'probing' | 'full' | 'waiter_only' | 'promoted';
 /** Consecutive ticks a recovered owner must look healthy before a promoted consumer drains back. */
@@ -86,6 +87,9 @@ export function electOwner(rows: readonly ListedConsumer[], current: Pick<Listed
 }
 const ownerOf = (row: ListedConsumer): ElectedOwner => ({ kind: row.kind, pid: row.pid, nonce: row.nonce, pid_ns: row.pid_ns, version: row.version, started_at: row.started_at,
   renewed_age_ms: row.renewed_age_ms, restart_required: row.restart_required, root_barrier_age_ms: row.root_barrier_age_ms, mode: row.mode });
+
+/** A waiter's probe ceiling: a third of CONSUMER_LIVE_MS, so a lapsed owner is seen within one liveness window. */
+export const WAITER_IDLE_MAX_MS = 30_000;
 
 export interface WaiterOnlyConsumerOpts {
   /** The gbrain command this process runs (`claimOwnerKind()`); resident kinds only reach this class. */
@@ -156,7 +160,8 @@ export class WaiterOnlyConsumer implements PersistenceConsumerLike {
     });
     return this.tickPromise;
   }
-  private backoff(): void { this.delayMs = Math.min(Math.max(this.delayMs, this.opts.pollMs ?? 250) * 2, Math.max(this.opts.pollMs ?? 250, this.opts.idleMaxMs ?? 5000)); }
+  /** Egress: a waiter re-reads the owner at most every WAITER_IDLE_MAX_MS, under CONSUMER_LIVE_MS so a lapsed owner is still seen within one liveness window. */
+  private backoff(): void { this.delayMs = Math.min(Math.max(this.delayMs, this.opts.pollMs ?? 250) * 2, Math.max(this.opts.pollMs ?? 250, this.opts.idleMaxMs ?? WAITER_IDLE_MAX_MS)); }
   private log(line: string): void {
     if (this.opts.log) { this.opts.log(line); return; }
     process.stderr.write(`[persistence] ${line}; fix: gbrain sources writer status --json; docs: docs/guides/live-sync.md#one-consumer-per-host\n`);
@@ -266,7 +271,9 @@ export class WaiterOnlyConsumer implements PersistenceConsumerLike {
   }
   wake(ownAdmission = false): void {
     if (this.inner) { this.inner.wake(ownAdmission); return; }
-    // A waiter claims nothing; the wake only brings the next probe forward so a lapsed owner is noticed sooner.
+    // A waiter claims nothing; the wake only brings the next probe forward so a lapsed owner is noticed sooner,
+    // and asks the owner to tick now instead of after its idle backoff (consumer-wake.ts).
+    if (this._mode === 'waiter_only') notifyConsumerWake(this.engine, this.opts.hostId);
     this.delayMs = this.opts.pollMs ?? 250;
     this.schedule(0);
   }

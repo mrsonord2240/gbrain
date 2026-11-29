@@ -23,6 +23,7 @@ import { isTerminal, type WriteRequest } from './model.ts';
 import { isWriteErrorCode, type WriteReceipt } from './types.ts';
 import { registerPgliteReopen } from '../pglite-lifecycle.ts';
 import { hostIdFor } from './identity.ts';
+import { notifyConsumerWake } from './consumer-wake.ts';
 import { assertMutationProtocol } from './protocol.ts';
 import { writeSwitchOn } from './switches.ts';
 import { pendingWriteHint } from './health.ts';
@@ -147,7 +148,7 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
   const kind = claimOwnerKind();
   const oneShot = isOneShotCommand() && kind !== 'serve' && !RESIDENT_CONSUMER_KINDS.includes(kind) ? { waiting: () => (settledWaiters.get(engine)?.size ?? 0) > 0 } : undefined;
   const full = () => new PersistenceConsumer(engine, config, preparePersistedMutation,
-    { drainNotice: kind === 'serve', oneShot, onSettled: row => { recordSettlement(engine); rememberSettled(engine, row.id); for (const listener of settledWaiters.get(engine)?.get(row.id) ?? []) listener(row); } });
+    { drainNotice: kind === 'serve', oneShot, wakeListen: !oneShot && kind !== 'sync' && (kind === 'serve' || RESIDENT_CONSUMER_KINDS.includes(kind)), onSettled: row => { recordSettlement(engine); rememberSettled(engine, row.id); for (const listener of settledWaiters.get(engine)?.get(row.id) ?? []) listener(row); } });
   const service: Service = kind !== 'serve' && RESIDENT_CONSUMER_KINDS.includes(kind) && engine.kind === 'postgres'
     ? { consumer: new WaiterOnlyConsumer(engine, config, full, { kind, hostId: hostIdFor(engine), pool: () => enginePoolStats(engine) }), stopping: false }
     : (() => { const consumer = full(); return { consumer, stopping: false, heartbeat: startConsumerHeartbeat(engine, consumer.hostId,
@@ -346,6 +347,8 @@ export async function awaitWrite(engine: BrainEngine, row: WriteRequest, config:
   }
   const cause = BLOCKED_WRITE_REASONS.find(reason => reason === row.blocked_reason);
   if (cause) return { kind: 'blocked', row, request_id: row.request_id, cause, command: `gbrain sources writer status ${row.source_id} --json` };
+  // Left for another process (this one may exit first): ask the host's listening owner to tick now, not after its idle backoff.
+  notifyConsumerWake(engine, hostIdFor(engine));
   return { kind: 'pending', row };
 }
 /** At most four progress reads per engine; concurrent waiters on one request share a read. */

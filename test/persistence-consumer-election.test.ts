@@ -73,11 +73,12 @@ describe('electOwner', () => {
     expect(electOwner([row({ renewed_age_ms: CONSUMER_LIVE_MS })], null, CEILING, self)).toBeNull();
     expect(electOwner([row({ mode: 'promoted', kind: 'sync' })], null, CEILING, self)?.kind).toBe('sync');
   });
-  test('the current owner is kept while merely stale (under 60 s) and dropped once lapsed', () => {
+  test('the current owner is kept while merely stale (under CONSUMER_LAPSED_MS) and dropped once lapsed', () => {
     const current = { pid: 4242, nonce: 'owner-nonce' };
-    expect(electOwner([row({ renewed_age_ms: 45_000 })], current, CEILING, self)?.pid).toBe(4242);
+    const stale = CONSUMER_LIVE_MS + 15_000;
+    expect(electOwner([row({ renewed_age_ms: stale })], current, CEILING, self)?.pid).toBe(4242);
     expect(electOwner([row({ renewed_age_ms: CONSUMER_LAPSED_MS })], current, CEILING, self)).toBeNull();
-    expect(electOwner([row({ renewed_age_ms: 45_000 }), row({ pid: 7, nonce: 'n7', kind: 'sync' })], null, CEILING, self)?.pid).toBe(7);
+    expect(electOwner([row({ renewed_age_ms: stale }), row({ pid: 7, nonce: 'n7', kind: 'sync' })], null, CEILING, self)?.pid).toBe(7);
   });
 });
 
@@ -130,7 +131,7 @@ describe('WaiterOnlyConsumer mode machine', () => {
     expect(h.made).toHaveLength(0);
   });
   for (const [label, lapsedRows] of [
-    ['lapsed 60 s', () => [row({ renewed_age_ms: CONSUMER_LAPSED_MS })]],
+    ['lapsed', () => [row({ renewed_age_ms: CONSUMER_LAPSED_MS })]],
     ['restart_required while its heartbeat is live', () => [row({ restart_required: true })]],
     ['a root barrier past the ceiling while its heartbeat is live', () => [row({ root_barrier_age_ms: CEILING + 1 })]],
     ['gone', () => []],

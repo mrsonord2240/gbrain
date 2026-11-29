@@ -216,6 +216,8 @@ export interface MinionQueueOpts {
   maxSpawnDepth?: number;
   /** Max attachment size in bytes. Default 5 MiB. */
   maxAttachmentBytes?: number;
+  /** Reuse a pass of the legacy-authority gate for this long (ms). Default 0: every call asks the database. */
+  authorityGateTtlMs?: number;
 }
 
 export interface MinionWorkerOpts {
