@@ -16,11 +16,15 @@ import type { WarmSocketState } from '../upgrade-restart.ts';
 /**
  * GBRA-175: whether the running serve's warm socket accepts this build and this shell's brain identity. Handshake only:
  * the serve runs nothing. `absent` when this brain has no socket (not Postgres, a thin client, or serve runs without
- * --cli-socket); a socket file nobody answers is `refused` (`connect_failed`), so a serve that did not come back shows.
+ * --cli-socket, or a platform with no POSIX uid, where the serve never binds one); a socket file nobody answers is `refused`
+ * (`connect_failed`), so a serve that did not come back shows.
  */
-export function probeCliSocket(peerCred: PeerCredSupport = peerCredSupport()): Promise<WarmSocketState> {
+export function probeCliSocket(peerCred: PeerCredSupport = peerCredSupport(), uid: () => number | undefined = () => process.getuid?.()): Promise<WarmSocketState> {
   const config = loadConfig();
   if (!config || config.engine !== 'postgres' || !config.database_url || isThinClient(config)) return Promise.resolve({ state: 'absent' });
+  // No POSIX uid (Windows): the serve never binds a warm socket here (server.ts refuses without one), so there is none to
+  // accept a build. Reporting `refused (no_uid)` failed every Windows restart with restart_unverified.
+  if (uid() === undefined) return Promise.resolve({ state: 'absent' });
   const home = configDir();
   const path = cliSocketPath(home);
   const problem = connectProblem(path, cliSocketDir(home));
