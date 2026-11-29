@@ -119,6 +119,14 @@ export interface CommitNotifierOptions {
   jobStatus: (jobId: string) => JobStatus | null;
   watch?: (source: NotifierSource, onChange: () => void) => (() => void) | null;
   trace?: (sourceId: string, event: Record<string, unknown>) => string | null;
+  /**
+   * Egress (opt-in; the resident sets them): while `sync.on_commit` is off nothing is watched, so the source list is
+   * re-read every `idleListMs` instead of LIST_EVERY_MS, and a nudge re-reads it at once (the flag keeps FLAG_EVERY_MS,
+   * so turning the flag on still takes effect at the next flag read). `markerScanMs` replaces MARKER_SCAN_MS; it is
+   * read each step (a verified marker wake raises it).
+   */
+  idleListMs?: number;
+  markerScanMs?: () => number;
 }
 
 export interface NotifierSourceSnapshot {
@@ -341,6 +349,8 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
   const nudge = () => {
     if (stopped) return;
     nudged = true;
+    // With the idle list interval on, the list may be minutes old; a nudge (a new marker, an IPC trigger) re-reads it.
+    if (opts.idleListMs !== undefined && !enabled) listedAt = -Infinity;
     if (nudgeTimer !== null) return;
     nudgeTimer = setTimer(() => { nudgeTimer = null; void tick(); }, NUDGE_MS);
   };
@@ -527,7 +537,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
     }
     if (stopped) return;
     if (t - leaseAt >= heartbeatMs) { leaseAt = t; const was = owner; await ownership(); if (owner && !was && sources.size) restoreStates(sources, await guard('reading the notifier states', () => opts.store.readStates([...sources.keys()]), []), now()); }
-    if (t - listedAt >= LIST_EVERY_MS) { listedAt = t; await refreshSources(); }
+    if (t - listedAt >= (!enabled && opts.idleListMs !== undefined ? opts.idleListMs : LIST_EVERY_MS)) { listedAt = t; await refreshSources(); }
     if (stopped) return;
     for (const rt of sources.values()) {
       const w = enabled && !excluded.has(rt.sourceId) && !rt.syncDisabled; if (w !== rt.watched) { rt.watched = w; if (w) listedAt = -Infinity; else closeWatch(rt); } else if (!rt.syncDisabled) continue; if (!w && (rt.state === 'retry' || rt.state === 'due') && !rt.markers.length) await transition(rt, { state: 'idle', reason: null, firstDue: 'clear', attempts: 0, error: null });
@@ -553,7 +563,7 @@ export function startCommitNotifier(opts: CommitNotifierOptions): CommitNotifier
       if (stopped) return;
       if (rt.watched) await observe(rt, heads);
     }
-    if (wasNudged || firstPass || t - markersAt >= MARKER_SCAN_MS) {
+    if (wasNudged || firstPass || t - markersAt >= (opts.markerScanMs?.() ?? MARKER_SCAN_MS)) {
       markersAt = t;
       firstPass = false;
       await readOwedMarkers(opts, guard, sources);

@@ -96,6 +96,8 @@ export interface SourceMovement {
 }
 
 export const MOVEMENT_WATCH_MS = 60_000;
+/** The longest gap between movement reads while every source is idle (nothing pending or parked). */
+export const MOVEMENT_WATCH_IDLE_MAX_MS = 600_000;
 
 const iso = (value: unknown): string | null => {
   if (value === null || value === undefined) return null;
@@ -251,14 +253,25 @@ export interface MovementWatch { stop(): void; tick(): Promise<void> }
  * (`unknown`, #6781) keeps its flip state, so a failed read neither repeats nor clears the notice; the timer never keeps
  * the process alive.
  */
-export function startMovementWatch(engine: BrainEngine, opts: { log: (line: string) => void; everyMs?: number; setInterval?: typeof setInterval; clearInterval?: typeof clearInterval } ): MovementWatch {
+export function startMovementWatch(engine: BrainEngine, opts: { log: (line: string) => void; everyMs?: number; idleMaxMs?: number; now?: () => number; setInterval?: typeof setInterval; clearInterval?: typeof clearInterval } ): MovementWatch {
   const flipped = new Set<string>();
   let inflight = false;
+  const every = opts.everyMs ?? MOVEMENT_WATCH_MS;
+  const idleMax = Math.max(every, opts.idleMaxMs ?? MOVEMENT_WATCH_IDLE_MAX_MS);
+  const now = opts.now ?? Date.now;
+  // Egress: each read is several statements per source binding. While every source is idle (nothing pending, or parked
+  // between runs) the timer skips reads, doubling the gap up to `idleMax`; any other state reads every tick again.
+  let gap = every;
+  let nextReadAt = 0;
   const tick = async () => {
     if (inflight) return;
     inflight = true;
     try {
-      for (const m of await readSourceMovement(engine)) {
+      const movement = await readSourceMovement(engine);
+      const idle = flipped.size === 0 && movement.every(m => m.movement_state === 'nothing_pending' || m.movement_state === 'parked');
+      gap = idle ? Math.min(gap * 2, idleMax) : every;
+      nextReadAt = now() + gap - every / 2;
+      for (const m of movement) {
         if (m.movement_state === 'unknown') continue;
         if (m.movement_state === 'not_moving' && !flipped.has(m.source_id)) {
           flipped.add(m.source_id);
@@ -269,8 +282,7 @@ export function startMovementWatch(engine: BrainEngine, opts: { log: (line: stri
       }
     } catch { /* a diagnostic read never disturbs the serve */ } finally { inflight = false; }
   };
-  const every = opts.everyMs ?? MOVEMENT_WATCH_MS;
-  const timer = (opts.setInterval ?? setInterval)(() => { void tick(); }, every);
+  const timer = (opts.setInterval ?? setInterval)(() => { if (now() >= nextReadAt) void tick(); }, every);
   (timer as { unref?: () => void }).unref?.();
   return { tick, stop: () => { (opts.clearInterval ?? clearInterval)(timer); } };
 }

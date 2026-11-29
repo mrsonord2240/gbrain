@@ -21,6 +21,7 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { hostIdFor } from '../persistence/identity.ts';
+import { notifyWake, SYNC_MARKER_WAKE_CHANNEL } from '../persistence/consumer-wake.ts';
 
 type Exec = Pick<BrainEngine, 'executeRaw'>;
 
@@ -111,6 +112,8 @@ export async function upsertMarker(engine: Exec, m: { sourceId: string; intent: 
      RETURNING *`,
     [m.sourceId, m.intent, m.wantedHead, m.requestedBy, m.jobId ?? null]);
   if (!row) throw new Error(`source ${m.sourceId} does not exist; no wanted marker recorded`);
+  // The host's lease-holding notifier scans markers on a long interval when it listens; this brings its scan forward.
+  notifyWake(engine as Exec & { kind?: string }, SYNC_MARKER_WAKE_CHANNEL, m.sourceId);
   return toMarker(row);
 }
 

@@ -19,7 +19,7 @@ import { SYNC_ON_COMMIT_KEY } from '../sync-config-keys.ts';
 import { hostIdFor } from '../persistence/identity.ts';
 import { isSyncDisabledConfig } from '../sync-policy.ts';
 import {
-  notifierDisabledByEnv, parseExcludedSources, parseOnCommit, startCommitNotifier,
+  MARKER_SCAN_MS, notifierDisabledByEnv, parseExcludedSources, parseOnCommit, startCommitNotifier,
   type CommitNotifier, type CommitNotifierOptions, type NotifierSource, type NotifierStore, type ResidentKind, type SkippedSource,
 } from '../commit-notifier.ts';
 import {
@@ -30,8 +30,33 @@ import { gitQuiet, resolveGitDirs, revParseHead, watchGitDirs, watchTargets } fr
 /** Per-source opt-out: source ids whose HEAD the notifier does not watch (markers still drain). */
 export const SYNC_ON_COMMIT_SOURCES_KEY = 'sync.on_commit.sources';
 const TRACE_MAX_BYTES = 256 * 1024;
+/** Egress: with `sync.on_commit` off, how often the source list is re-read (a nudge re-reads it at once). */
+export const IDLE_LIST_MS = 300_000;
+/** The marker scan once a verified LISTEN brings it forward on every new marker (consumer-wake.ts). */
+export const LISTENING_MARKER_SCAN_MS = 120_000;
 
 let active: { notifier: CommitNotifier; resident: ResidentKind } | null = null;
+/** The process's marker-wake LISTEN (one per process, like the notifier); verified once its probe arrived. */
+let markerWake: { verified: boolean; stop(): Promise<void> } | null = null;
+const markerWakeVerified = (): boolean => markerWake?.verified === true;
+
+/** Reads `sync.on_commit` and `sync.on_commit.sources` in one statement, shared by the two reads of one step. */
+function flagPairReader(engine: BrainEngine): { read(): Promise<Record<string, string | null>> } {
+  let cached: { at: number; values: Promise<Record<string, string | null>> } | null = null;
+  return {
+    read() {
+      const t = Date.now();
+      if (!cached || t - cached.at > 1_000) {
+        const values = engine.executeRaw<{ key: string; value: string | null }>('SELECT key,value FROM config WHERE key = ANY($1::text[])',
+          [[SYNC_ON_COMMIT_KEY, SYNC_ON_COMMIT_SOURCES_KEY]]).then(rows => Object.fromEntries(rows.map(row => [row.key, row.value])));
+        const entry = { at: t, values };
+        cached = entry;
+        values.catch(() => { if (cached === entry) cached = null; });
+      }
+      return cached.values;
+    },
+  };
+}
 
 /** The notifier running in this process, if any (the IPC handler and the serve runner nudge it). */
 export function residentNotifier(): { notifier: CommitNotifier; resident: ResidentKind } | null { return active; }
@@ -165,13 +190,17 @@ export function residentNotifierOptions(engine: BrainEngine, opts: ResidentNotif
   const env = opts.env ?? process.env;
   // Host identity: the persistence host id (minted on first use, as a managed claim or a recorded classic sync does).
   const hostId = opts.hostId ?? hostIdFor(engine);
+  const flags = flagPairReader(engine);
   const defaults: Omit<CommitNotifierOptions, 'resident' | 'log' | 'hostId'> = {
     store: sqlNotifierStore(engine),
     maxConcurrent: 1,
     firstSliceSeconds: 30,
     sliceSeconds: 120,
-    readFlag: async () => parseOnCommit(await engine.getConfig(SYNC_ON_COMMIT_KEY)),
-    readExcluded: async () => parseExcludedSources(await engine.getConfig(SYNC_ON_COMMIT_SOURCES_KEY)),
+    // One statement for both keys: the step reads the flag, then the exclusion list, back to back.
+    readFlag: async () => parseOnCommit((await flags.read())[SYNC_ON_COMMIT_KEY]),
+    readExcluded: async () => parseExcludedSources((await flags.read())[SYNC_ON_COMMIT_SOURCES_KEY]),
+    idleListMs: IDLE_LIST_MS,
+    markerScanMs: () => markerWakeVerified() ? LISTENING_MARKER_SCAN_MS : MARKER_SCAN_MS,
     listSources: () => listHostSources(engine, hostId, env),
     lastCommit: async (sourceId) => (await engine.executeRaw<{ last_commit: string | null }>('SELECT last_commit FROM sources WHERE id=$1', [sourceId]))[0]?.last_commit ?? null,
     revParse: revParseHead,
@@ -198,9 +227,22 @@ export function startResidentNotifier(engine: BrainEngine, opts: ResidentNotifie
   // autopilot daemon) runs the cleanup pass and exits; stopping here releases the host's notifier lease first, so the
   // next resident owns it at its first claim instead of after the lease expires. A SIGKILL still waits for expiry.
   let deregisterCleanup = (): void => {};
-  const wrapped: CommitNotifier = Object.assign(Object.create(Object.getPrototypeOf(notifier)), notifier, {
-    stop: async () => { deregisterCleanup(); if (active === entry) active = null; await stop(); },
-  });
+  const wrapped: CommitNotifier = Object.assign(Object.create(Object.getPrototypeOf(notifier)), notifier);
+  // Egress: a new wanted marker anywhere notifies; the notifier nudges itself, so its marker scan can run every
+  // LISTENING_MARKER_SCAN_MS instead of every MARKER_SCAN_MS. Only on Postgres, only when the LISTEN is verified.
+  const wakeStarted = engine.kind === 'postgres' && !markerWake && opts.markerScanMs === undefined;
+  if (wakeStarted) {
+    const pending = { verified: false, stop: async () => {} };
+    markerWake = pending;
+    void import('../persistence/consumer-wake.ts').then(({ startVerifiedListen, SYNC_MARKER_WAKE_CHANNEL }) =>
+      startVerifiedListen(engine, SYNC_MARKER_WAKE_CHANNEL, () => { nudgeResidentNotifier(); })).then(listen => {
+      if (markerWake === pending) markerWake = listen; else void listen.stop();
+    }, () => undefined);
+  }
+  wrapped.stop = async () => {
+    if (wakeStarted && markerWake) { const listen = markerWake; markerWake = null; await listen.stop().catch(() => undefined); }
+    deregisterCleanup(); if (active === entry) active = null; await stop();
+  };
   deregisterCleanup = registerCleanup(`commit-notifier:${opts.resident}`, () => wrapped.stop());
   Object.defineProperties(wrapped, {
     enabled: { get: () => notifier.enabled }, owner: { get: () => notifier.owner }, decisions: { get: () => notifier.decisions },

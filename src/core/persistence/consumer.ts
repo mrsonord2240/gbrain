@@ -39,6 +39,7 @@ import { faultPoint } from './fault-points.ts';
 import { abandonedClaimCutoff, EFFECT_OWNER_KEY_SQL, PROCESS_STARTED_AT, releaseAbandonedClaims } from './effect-journal.ts';
 import { readWriteSwitchSnapshot, writeSwitchOn } from './switches.ts';
 import { consumerConnectionRoute, consumerStatementEngine, poolerExposureLine } from './consumer-lane.ts';
+import { DEFAULT_IDLE_MAX_MS, LISTENING_IDLE_MAX_MS, startConsumerWakeListener, type VerifiedListen } from './consumer-wake.ts';
 import { isConnectionLoss } from '../retry-matcher.ts';
 import { INSPECT_OWNER_RETRY_MS } from './health.ts';
 import { lockOpenOsError } from './native-lock.ts';
@@ -170,6 +171,9 @@ export class PersistenceConsumer implements PersistenceConsumerLike {
   private wakeRequested = false;
   private fullTickRequested = true;
   private idleDelayMs = 0;
+  /** Egress: a verified cross-process wake (consumer-wake.ts) lets the idle backoff stretch to LISTENING_IDLE_MAX_MS. */
+  private wakeListener: Promise<VerifiedListen> | undefined;
+  private wakeListening = false;
   private timerDueAt = 0;
   private nextDelayMs: number | undefined;
   private topologyRetryAfter = new Map<string, number>();
@@ -272,6 +276,8 @@ export class PersistenceConsumer implements PersistenceConsumerLike {
       zombieCap?: number;
       /** Write the long-drain progress line on stderr (serve; never a CLI command that may print --json). */
       drainNotice?: boolean;
+      /** A long-lived resident (serve, jobs, autopilot, mcp): LISTEN for this host's wakes and, verified, idle up to LISTENING_IDLE_MAX_MS (consumer-wake.ts). */
+      wakeListen?: boolean;
       /**
        * GBRA-156: the consumer of a one-shot command (`put`, `cli`, `import`, ...). While `waiting` says a caller in this
        * process awaits a write, it runs only what that write's claim can depend on; housekeeping (recovery and topology scans,
@@ -292,6 +298,11 @@ export class PersistenceConsumer implements PersistenceConsumerLike {
     const exposure = poolerExposureLine(consumerConnectionRoute(this.engine));
     if (exposure && !this.routeLogged && !this.opts.onError) { this.routeLogged = true; process.stderr.write(`${exposure}\n`); }
     if (this.opts.requestsOnly) this.projectionWorker = this.effectsWorker = this.topologyWorker = this.maintenanceWorker = PARKED_WORKER;
+    // A resident owner listens for wakes from this host's other processes; a one-shot or drain consumer never idles long.
+    if (this.opts.wakeListen && this.engine.kind === 'postgres' && !this.opts.oneShot && !this.opts.requestsOnly && this.opts.idleMaxMs === undefined && !this.wakeListener) {
+      this.wakeListener = startConsumerWakeListener(this.engine, this.hostId, () => this.wake());
+      void this.wakeListener.then(listener => { this.wakeListening = listener.verified && !this.stopping; });
+    }
     this.schedule(0);
   }
   /**
@@ -307,7 +318,7 @@ export class PersistenceConsumer implements PersistenceConsumerLike {
     this.progressWake = true; this.idleDelayMs = this.pollMs; this.schedule(0);
   }
   private get pollMs(): number { return this.opts.pollMs ?? 250; }
-  private get idleMaxMs(): number { return Math.max(this.pollMs, this.opts.idleMaxMs ?? 5000); }
+  private get idleMaxMs(): number { return Math.max(this.pollMs, this.opts.idleMaxMs ?? (this.wakeListening ? LISTENING_IDLE_MAX_MS : DEFAULT_IDLE_MAX_MS)); }
   private schedule(ms: number): void {
     if (this.stopping) return;
     if (ms === 0) this.fullTickRequested = true;
@@ -1308,6 +1319,10 @@ export class PersistenceConsumer implements PersistenceConsumerLike {
     await this.topologyWorker;
     await this.maintenanceWorker;
     await this.turnDone;
+    const listener = this.wakeListener;
+    this.wakeListener = undefined;
+    this.wakeListening = false;
+    if (listener) await listener.then(l => l.stop(), () => undefined);
     this.unobserveCheckout?.();
     this.unobserveCheckout = undefined;
     try { this.loopDelay?.disable(); } catch { /* fail-open */ }

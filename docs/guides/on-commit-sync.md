@@ -75,7 +75,10 @@ and intent: freshness, pull or full) before anything runs. Whoever syncs the
 source re-checks the markers when it finishes and clears only the ones it
 satisfied and nobody re-recorded meanwhile; anything left gets one more run.
 Residents also scan the markers every 15 seconds, so a request that lands while
-a sync is finishing is still served.
+a sync is finishing is still served. On Postgres with a session or direct
+connection, recording a marker sends a NOTIFY that starts the scan at once, so
+the periodic scan stretches to every 2 minutes; with `sync.on_commit` off the
+resident re-reads its source list every 5 minutes instead of every minute.
 
 - gbrain sync trigger --source <id> [--json] records the request and answers
   queued (a job was queued; stdout keeps job_id=N), coalesced (a job for the

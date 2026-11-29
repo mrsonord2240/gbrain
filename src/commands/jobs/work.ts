@@ -204,6 +204,8 @@ export async function runJobsWork({ args, engine, queue }: JobsCommandContext): 
   const worker = new MinionWorker(engine, {
     queue: queueName, concurrency, maxRssMb, healthCheckInterval,
     jobIsolation, childCliInvocation, childTiniPath, pollInterval,
+    // Egress: a resident worker re-asks the legacy-authority gate once a minute, not six times per poll.
+    authorityGateTtlMs: 60_000,
     longJobNames: lanes.longJobNames, shortJobReservedSlots: lanes.shortJobReservedSlots,
     ...(terminalHook ? { onJobSettled: terminalHookNotifier(engine, terminalHook).onJobSettled } : {}),
   });

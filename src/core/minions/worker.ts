@@ -289,6 +289,7 @@ export class MinionWorker extends EventEmitter {
     this.queue = new MinionQueue(engine, {
       maxSpawnDepth: opts?.maxSpawnDepth,
       maxAttachmentBytes: opts?.maxAttachmentBytes,
+      authorityGateTtlMs: opts?.authorityGateTtlMs,
     });
     let cores = 0;
     try { cores = cpus().length; } catch { /* telemetry best-effort */ }
@@ -575,6 +576,10 @@ export class MinionWorker extends EventEmitter {
         reconnectedThisTick = true;
         await this.reconnectAfterConnectionError(site, e);
       };
+      // Egress: with nothing in flight here and no active, waiting or waiting-children row anywhere, all four sweeps
+      // below would find nothing; one EXISTS replaces their dozen statements and three transactions. An unknown answer
+      // runs the sweeps, which report and recover a lost connection themselves.
+      if (this.inFlight.size === 0 && await Promise.resolve().then(() => this.queue.hasSweepableJobs()).catch(() => true) === false) return;
       try {
         const { requeued, dead } = await this.queue.handleStalled();
         if (requeued.length > 0) console.log(`Stall detector: requeued ${requeued.length} jobs`);

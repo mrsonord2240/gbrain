@@ -14,7 +14,7 @@
  * barrier) and its identity file paths, so a waiter and doctor judge the owner
  * from the database alone, never from a socket or its filesystem.
  *
- * The heartbeat is single-flight on its own timer (default every 10 s, each
+ * The heartbeat is single-flight on its own timer (every 30 s for a resident, 10 s otherwise, each
  * renewal under its own deadline), independent of claim renewal: an idle
  * `serve` holds no claim and still has to prove it is alive. Renewals run on
  * the engine's direct lane (`executeRawDirect`, as the claim lease does). On
@@ -37,14 +37,19 @@ import type { SqlEngine } from './model.ts';
 
 /** Kinds whose process stays resident: they defer to the first live full consumer of their host (`serve` always starts full). */
 export const RESIDENT_CONSUMER_KINDS: readonly string[] = ['serve', 'sync', 'jobs', 'autopilot', 'mcp'];
-/** A row renewed within this window is live. */
-export const CONSUMER_LIVE_MS = 30_000;
+/**
+ * A row renewed within this window is live. Three resident renewals (RESIDENT_RENEWAL_MS), as it was three
+ * renewals at the old 10 s cadence; the windows grew with the cadence (egress, 2026-11-28) and never shrink.
+ */
+export const CONSUMER_LIVE_MS = 90_000;
 /** A row not renewed for this long is lapsed: its process is gone or starved; a waiter promotes itself. */
-export const CONSUMER_LAPSED_MS = 60_000;
+export const CONSUMER_LAPSED_MS = 180_000;
 /** A row lapsed this long is deleted by the next renewal of any consumer on the host. */
-export const CONSUMER_PURGE_MS = 90_000;
-/** Renewal cadence of a full consumer's heartbeat. */
+export const CONSUMER_PURGE_MS = 270_000;
+/** Renewal cadence of a short-lived (one-shot) full consumer's heartbeat. */
 export const CONSUMER_RENEWAL_MS = 10_000;
+/** Renewal cadence of a resident full consumer (`serve`, `jobs`, ...): each renewal is a statement a hosted database bills. */
+export const RESIDENT_RENEWAL_MS = 30_000;
 /** How long one renewal or probe may take before it is dropped (the consumer's phase deadline). */
 export const CONSUMER_DEADLINE_MS = 5_000;
 
@@ -227,7 +232,7 @@ const RENEW_SQL = `WITH purged AS (
 
 /**
  * Starts this process's heartbeat row for `hostId` and renews it every
- * `everyMs` (default 10 s). The first renewal runs at once. Each renewal is
+ * `everyMs` (default RESIDENT_RENEWAL_MS for a resident kind, CONSUMER_RENEWAL_MS otherwise). The first renewal runs at once. Each renewal is
  * bounded by `deadlineMs`; an overrun is cancelled through its signal and
  * counted as a failure. Inert on PGLite (`stop()` resolves at once).
  */
@@ -237,7 +242,7 @@ export function startConsumerHeartbeat(engine: DirectEngine, hostId: string, opt
   const paths = opts.paths ?? hostIdentityPathsFor(engine);
   const execute = (sql: string, params: unknown[], signal: AbortSignal) =>
     engine.executeRawDirect ? engine.executeRawDirect(sql, params, { signal }) : engine.executeRaw(sql, params, { signal });
-  const everyMs = opts.everyMs ?? CONSUMER_RENEWAL_MS;
+  const everyMs = opts.everyMs ?? (RESIDENT_CONSUMER_KINDS.includes(opts.kind) ? RESIDENT_RENEWAL_MS : CONSUMER_RENEWAL_MS);
   const deadlineMs = opts.deadlineMs ?? CONSUMER_DEADLINE_MS;
   let stopped = false;
   let failures = 0;

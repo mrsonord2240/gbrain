@@ -371,6 +371,20 @@ export function coalesceDecision(row: Record<string, unknown>, authority: Submis
   return RELEASABLE.has(status) ? 'release' : 'coalesce';
 }
 
+/**
+ * A pass of the gate, reused for `ttlMs` (egress: an idle resident worker otherwise asks six times per poll, every
+ * answer the same). Only a pass is remembered; a refusal is re-asked every call, so a reviewed queue unblocks at once.
+ */
+export class UnreviewedJobsGate {
+  private passedAt = -Infinity;
+  constructor(private readonly engine: BrainEngine, private readonly ttlMs: number) {}
+  async assert(): Promise<void> {
+    if (this.ttlMs > 0 && Date.now() - this.passedAt < this.ttlMs) return;
+    await assertNoUnreviewedJobs(this.engine);
+    this.passedAt = Date.now();
+  }
+}
+
 /** Startup and claim gate: do not let sweeps silently destroy unresolved legacy dependency graphs. */
 export async function assertNoUnreviewedJobs(engine: BrainEngine): Promise<void> {
   const rows = await engine.executeRaw<{ id: number; submission_authority: unknown }>(
