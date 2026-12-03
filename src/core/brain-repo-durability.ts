@@ -867,6 +867,17 @@ function remoteHost(repoPath: string): string {
 }
 
 /**
+ * The `credential.helper` value for a store file. Git runs a helper through the
+ * shell, so an unquoted Windows path loses its backslashes there: git-credential-store
+ * then writes `C:UsersUser.gbraingit-credentials` (the token, in plaintext) into the
+ * repo's working directory and never reads the real store. Forward slashes and quotes
+ * survive the shell on every platform.
+ */
+export function credentialStoreHelper(store: string): string {
+  return `store --file "${store.replace(/\\/g, '/')}"`;
+}
+
+/**
  * Wire a repo-scoped credential. If a working helper is already configured,
  * reuse it (no plaintext write). Otherwise fall back to a 0600 store file wired
  * via the repo's LOCAL config only (least-privilege — not every github.com
@@ -900,7 +911,7 @@ function wireRepoCredential(repoPath: string, pat: string, dryRun: boolean): { s
   }
   try { chmodSync(store, 0o600); } catch { /* */ }
   // Repo-LOCAL wiring → only this repo uses the store (D11).
-  gitConfigSet(repoPath, 'credential.helper', `store --file ${store}`);
+  gitConfigSet(repoPath, 'credential.helper', credentialStoreHelper(store));
   gitConfigSet(repoPath, CRED_MANAGED_KEY, 'true');
   return { status: 'fixed', detail: `wired repo-scoped credential for ${host} (store 0600)` };
 }

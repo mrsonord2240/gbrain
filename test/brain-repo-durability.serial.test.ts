@@ -9,7 +9,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
-  hardenBrainRepo, unhardenBrainRepo, acceptPat, maintainPushLog,
+  hardenBrainRepo, unhardenBrainRepo, acceptPat, maintainPushLog, credentialStoreHelper,
 } from '../src/core/brain-repo-durability.ts';
 
 const PAT = 'ghp_TESTSECRETTOKEN0123456789abcdef';
@@ -131,6 +131,13 @@ describe('hardenBrainRepo', () => {
     expect(statSync(store).mode & 0o077).toBe(0); // not group/other readable
     expect(git(work, 'config', '--local', '--get', 'credential.helper')).toContain('store --file');
     expect(cfg(work, 'gbrain.durability.managedcredential')).toBe('true');
+  });
+
+  test('D11 — the store helper path survives the shell (no backslashes, quoted)', () => {
+    expect(credentialStoreHelper('C:\\Users\\User\\.gbrain\\git-credentials'))
+      .toBe('store --file "C:/Users/User/.gbrain/git-credentials"');
+    expect(credentialStoreHelper('/home/a b/.gbrain/git-credentials'))
+      .toBe('store --file "/home/a b/.gbrain/git-credentials"');
   });
 
   test('D11 — reuses an existing credential.helper (no plaintext store written)', async () => {
