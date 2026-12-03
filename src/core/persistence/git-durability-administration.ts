@@ -33,7 +33,7 @@ import { requireWriterAdminIntent, assertWriterAdminState, writerAdminState } fr
 import { gitDurabilityPolicy, planGitDurabilityCatchUp, requeueGitDurabilityCatchUp } from './git-durability-policy.ts';
 import { refusalEnvelope, retryParkedEffects } from './effect-retry.ts';
 import { GIT_PUSH_CODES } from './git-push-holds.ts';
-import { patchManagedDurabilityBlock } from '../brain-repo-durability.ts';
+import { credentialStoreHelper, patchManagedDurabilityBlock } from '../brain-repo-durability.ts';
 import { findResolverFile } from '../resolver-filenames.ts';
 
 export const GIT_DURABILITY_PARAMS = ['source_id', 'enable', 'disable', 'pat_file', 'dry_run', 'admin_intent', 'expected_state'] as const;
@@ -166,7 +166,7 @@ export async function wireDurabilityCredential(root: string, remote: string | nu
   const kept = lines.filter(entry => entry && !(entry.startsWith(prefix) && entry.endsWith(`@${host}`)));
   writeFileSync(store, `${[...kept, line].join('\n')}\n`, { mode: 0o600 });
   try { chmodSync(store, 0o600); } catch { /* best effort on filesystems without modes */ }
-  const set = await git(root, ['config', '--local', 'credential.helper', `store --file ${store}`]);
+  const set = await git(root, ['config', '--local', 'credential.helper', credentialStoreHelper(store)]);
   const mark = await git(root, ['config', '--local', CRED_MANAGED_KEY, 'true']);
   if (set.code !== 0 || mark.code !== 0) throw opError('git_unavailable', 'The repo-local credential helper could not be configured.',
     `git config --local in ${root} failed, so the push credential was not wired; nothing else changed. Check that the checkout's .git/config is writable on the brain host, then rerun.`);
