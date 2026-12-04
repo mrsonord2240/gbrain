@@ -26,7 +26,7 @@ import { OperationError, opError } from './contract.ts';
 import { hostFix, invalidParam } from './op-fix.ts';
 
 /** stdio and legacy bearer tokens have no per-client surface row: the server's own start flag decides. */
-const NO_CLIENT_SURFACE = 'no per-client surface on this transport; the server surface is set on the host with `gbrain serve --surface <verbs|starter|full>`';
+const NO_CLIENT_SURFACE = 'no per-client surface on this transport; the server surface is set on the host with `gbrain serve --surface <verbs|core|starter|full>`';
 import { opAllowedForBoundClient } from './context.ts';
 
 // --- WP4 (T9): request_tools — discovery + pull-based per-client unlock ---
@@ -56,6 +56,80 @@ function firstSentenceOf(description: string): string {
   return s.length > 160 ? `${s.slice(0, 157)}...` : s;
 }
 
+type CatalogDetail = 'summary' | 'full';
+interface SummaryCatalogGroup { area: string; one_line: string; tools: string[] }
+interface FullCatalogGroup { area: string; one_line: string; tools: Array<{ name: string; one_line: string }> }
+
+/** Concise, neutral one-line summaries per catalog area (never embed hidden op names). */
+const AREA_SUMMARIES: Readonly<Record<string, string>> = {
+  'action-ledger': 'Outside action log, summary totals, and entries.',
+  admin: 'Brain stats, health, doctor, usage, and maintenance.',
+  advisor: 'Ranked read-only upkeep recommendations for the brain.',
+  'agent-policy': 'Agent action policy checks, rules, and spend holds.',
+  chronicle: 'Dated events, daily timeline views, and backfill.',
+  code: 'Code symbol definitions, references, call graphs, and impact.',
+  correct: 'Record a user correction as a standing rule and fact fix.',
+  discovery: 'Tool catalog discovery and surface expansion.',
+  entities: 'Extraction review and identity links.',
+  facts: 'Permanent fact removal and purge operations.',
+  files: 'Local file listing, upload, registration, and verification.',
+  household: 'Household tasks, due items, and at-risk tracking.',
+  identity: 'Brain identity and caller access info.',
+  ingest: 'Ingestion activity logging and log reads.',
+  insights: 'Salience, anomalies, trajectories, experts, and takeaways.',
+  jobs: 'Background jobs, agent runs, and event watches.',
+  links: 'Wikilinks, backlinks, graph traversal, and orphans.',
+  loops: 'Open loops waiting on follow-up, close, or mute.',
+  memory: 'Fact extraction, memory confirmation, and proposals.',
+  'memory-settings': 'Memory writeback and per-conversation save settings.',
+  'memory-verbs': 'Core memory verbs for reading, saving, and context packs.',
+  onboarding: 'Onboarding status and initial job proposals.',
+  ontology: 'Ontology dimensions, proposals, and conflicts.',
+  other: 'Connectors, source inspection, and storage registration.',
+  pages: 'Pages, edits, batch writes, uploads, versions, and receipts.',
+  questions: 'Pinned questions, refresh, and status tracking.',
+  schema: 'Schema packs, linting, type graphs, and mutations.',
+  search: 'Keyword and hybrid retrieval, evidence, and tuning.',
+  secrets: 'Reveal stored secret values.',
+  skills: 'Skill catalog, assets, revisions, policies, and sync.',
+  sources: 'Registered brain sources and path resolution.',
+  storage: 'Archived object storage lookup, listing, and reads.',
+  sync: 'Synchronize brain sources with the database.',
+  tags: 'Page tag listing and updates.',
+  takes: 'Editorial opinions, reasoning, scorecards, and calibration.',
+  timeline: 'Timelines, dated entries, and conflict checks.',
+};
+
+function areaOneLine(area: string, areaOps: Operation[]): string {
+  if (Object.hasOwn(AREA_SUMMARIES, area)) return AREA_SUMMARIES[area];
+  const fallback = firstSentenceOf(areaOps[0]?.description ?? area);
+  return fallback.length > 120 ? `${fallback.slice(0, 117)}...` : fallback;
+}
+
+function buildCatalog(ops: Operation[], full: boolean): SummaryCatalogGroup[] | FullCatalogGroup[] {
+  const groups = new Map<string, Operation[]>();
+  for (const op of ops) {
+    // Area names are non-contractual grouping labels (amendment 22).
+    const area = op.area ?? 'other';
+    const bucket = groups.get(area) ?? [];
+    bucket.push(op);
+    groups.set(area, bucket);
+  }
+  const sorted = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
+  if (full) {
+    return sorted.map(([area, areaOps]) => ({
+      area,
+      one_line: areaOneLine(area, areaOps),
+      tools: areaOps.map(op => ({ name: op.name, one_line: firstSentenceOf(op.description) })),
+    }));
+  }
+  return sorted.map(([area, areaOps]) => ({
+    area,
+    one_line: areaOneLine(area, areaOps),
+    tools: areaOps.map(op => op.name),
+  }));
+}
+
 /**
  * The set of ops VISIBLE to this caller (never leak hidden names — C8/
  * amendment 11 class): bounded by the server ceiling (ops above it can
@@ -74,7 +148,7 @@ function firstSentenceOf(description: string): string {
  */
 async function visibleOpsForCaller(
   ctx: OperationContext,
-  ceiling: 'verbs' | 'starter' | 'full',
+  ceiling: 'verbs' | 'core' | 'starter' | 'full',
 ): Promise<Operation[]> {
   // The assembled op list lives in ../operations.ts, which spreads THIS
   // module's array — so it must never be imported statically here. Loaded
@@ -116,13 +190,40 @@ async function visibleOpsForCaller(
 }
 
 /**
+ * MCP clients (initialize `clientInfo.name`) that build the model's tool list
+ * once and never take a tool request_tools adds in the same turn, read from
+ * their source: Codex 0.170 logs tools/list_changed and drops it (its refresh
+ * is the off-by-default `mcp_tool_list_changed` feature, read per turn), and
+ * OpenClaw 2026.11 drops its cached catalog on tools/list_changed but builds a
+ * run's tools when the run starts. For these clients request_tools says so
+ * instead of telling the model to call the new tools now.
+ */
+const NO_MIDTURN_RELOAD: Readonly<Record<string, string>> = {
+  'codex-mcp-client': 'Codex does not reload its tool list after tools/list_changed (unless its experimental mcp_tool_list_changed feature is on, and then only from the next turn), so you cannot call these tools in this turn. Answer with the tools already in your list. For every tool from the start of a session, the user re-registers gbrain with `gbrain setup codex --surface full`.',
+  'openclaw-bundle-mcp': "OpenClaw builds its tool list when a run starts, so these tools become callable from the user's next message in this session, not in this run. Answer now with the tools already in your list. For every tool from the start of a session, the user moves gbrain's OpenClaw entry to `serve --surface full` (`gbrain setup openclaw` prints the command).",
+};
+
+function midTurnReloadNote(ctx: OperationContext): string | undefined {
+  const client = ctx.mcpCaller?.client;
+  return client && Object.hasOwn(NO_MIDTURN_RELOAD, client) ? NO_MIDTURN_RELOAD[client] : undefined;
+}
+
+/**
  * Stdio branch of the {surface} call: widen this session's allow-set (the
  * one tools/list and dispatch share), never past `--access read-only` or
  * GBRAIN_MCP_FORCE_SURFACE, then answer with the newly allowed tools'
  * schemas so a client that ignores `tools/list_changed` can call them by
  * name. Nothing is written; a new session starts at the registered surface.
  */
-async function widenStdioSession(ctx: OperationContext, requested: 'verbs' | 'starter' | 'full'): Promise<Record<string, unknown>> {
+/**
+ * GST-4055: a client that opens a new MCP session for every call and keeps the tool list it read at registration (QM
+ * does both) never sees a session widen or a later tools/list. Nothing persists a stdio widen (stdio has no client
+ * identity to bind it to), so the registration has to carry the surface.
+ */
+const STATELESS_CLIENT_NOTE = (surface: string) =>
+  `A client that opens a new session for every call, or never re-reads tools/list, gets these tools only when gbrain is registered with them: --surface ${surface} --advertise ${surface} (a narrower --advertise or mcp.advertised_surface still hides them from tools/list).`;
+
+async function widenStdioSession(ctx: OperationContext, requested: 'verbs' | 'core' | 'starter' | 'full'): Promise<Record<string, unknown>> {
   const session = ctx.stdioSurface!;
   const { clampSurface, sessionWidenAllowed, surfaceWiderThan } = await import('../../mcp/surface.ts');
   session.widenAllowed = await sessionWidenAllowed(ctx.engine, ctx.config);
@@ -136,10 +237,13 @@ async function widenStdioSession(ctx: OperationContext, requested: 'verbs' | 'st
   }
   const target = clampSurface(requested);
   if (!surfaceWiderThan(target, session.surface)) {
+    const lasting = session.surface === session.registered
+      ? 'in this session and in every new one'
+      : `in this session, which was widened earlier; a new session starts at the registered surface ('${session.registered}') again`;
     return { persisted: false, scope: 'session', surface: session.surface, widened: false,
       note: target !== requested
         ? `GBRAIN_MCP_FORCE_SURFACE caps this server at '${target}', so this session stays at '${session.surface}'.`
-        : `This session already serves '${session.surface}', which includes everything in '${requested}'.` };
+        : `This session already serves '${session.surface}', which includes everything in '${requested}'. Its tools are callable by name ${lasting}, even when tools/list shows fewer (a server started with --advertise lists only part of it). ${STATELESS_CLIENT_NOTE(requested)}` };
   }
   if (ctx.dryRun) return { persisted: false, scope: 'session', dry_run: true, surface: target, previous: session.surface };
   const change = session.widen(target);
@@ -151,7 +255,7 @@ async function widenStdioSession(ctx: OperationContext, requested: 'verbs' | 'st
   return {
     persisted: false, scope: 'session', surface: target, previous: change.from,
     tools: buildToolDefs(visible, { strictParams }),
-    note: `This session now serves '${target}' (tools/list_changed was sent). Call the new tools by name now; their schemas are above. A new session starts at the registered surface. ${persistent}`,
+    note: `This session now serves '${target}' (tools/list_changed was sent). ${midTurnReloadNote(ctx) ?? 'Call the new tools by name now; their schemas are above.'} A new session starts at the registered surface again. ${STATELESS_CLIENT_NOTE(requested)} ${persistent}`,
   };
 }
 
@@ -159,7 +263,7 @@ const request_tools: Operation = {
   name: 'request_tools',
   idempotent: false,
   outputRedaction: 'no_stored_text',
-  description: 'More tools and params: no arguments lists your catalog; {tools: [names]} returns schemas with every param you may pass; {surface} widens it (per client or stdio session).',
+  description: 'Tools: {} lists catalog; {tools} gets schemas; {surface} widens.',
   area: 'discovery',
   // FOV-4: callable by read OR agent scope — discovery for every token class.
   agentCallable: true,
@@ -167,12 +271,21 @@ const request_tools: Operation = {
     tools: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Tool names to fetch.',
+      description: 'Tool names.',
     },
     surface: {
       type: 'string',
       enum: ['verbs', 'starter', 'full'],
-      description: 'stdio: this session only.',
+      description: 'New surface.',
+    },
+    area: {
+      type: 'string',
+      description: 'Area.',
+    },
+    detail: {
+      type: 'string',
+      enum: ['summary', 'full'],
+      description: 'Level.',
     },
   },
   scope: 'read',
@@ -183,6 +296,12 @@ const request_tools: Operation = {
   mutating: true,
   handler: async (ctx, p) => {
     const { surfaceWiderThan, isMcpSurface, clampSurface } = await import('../../mcp/surface.ts');
+    const rawDetail = p.detail as string | undefined;
+    if (rawDetail !== undefined && rawDetail !== 'summary' && rawDetail !== 'full') {
+      throw invalidParam(ctx, 'request_tools', 'detail', 'detail must be one of: summary, full (got an unrecognized value)', { choices: ['summary', 'full'] });
+    }
+    const detailMode = rawDetail as CatalogDetail | undefined;
+
     // Unset ceiling (local CLI / direct dispatch) = 'full' — trusted-local
     // callers were never surface-bounded.
     const ceiling = ctx.surfaceCeiling ?? 'full';
@@ -193,13 +312,15 @@ const request_tools: Operation = {
       const surfaceChange = await request_tools.handler(ctx, { surface: p.surface }) as Record<string, unknown>;
       const changed = !surfaceChange.dry_run && (surfaceChange.persisted === true || surfaceChange.scope === 'session') && isMcpSurface(surfaceChange.surface as string);
       const described = changed ? { ...ctx, surface: surfaceChange.surface as OperationContext['surface'] } : ctx;
-      return { ...(await request_tools.handler(described, { tools: p.tools }) as Record<string, unknown>), surface_change: surfaceChange };
+      const nextParams: Record<string, unknown> = { tools: p.tools };
+      if (detailMode !== undefined) nextParams.detail = detailMode;
+      return { ...(await request_tools.handler(described, nextParams) as Record<string, unknown>), surface_change: surfaceChange };
     }
 
     // ── persist branch ({surface}) ──────────────────────────────────────
     if (p.surface !== undefined) {
       const requested = p.surface as string;
-      if (!isMcpSurface(requested)) {
+      if (requested !== 'verbs' && requested !== 'starter' && requested !== 'full') {
         // Backstop for direct handler calls — MCP dispatch already rejects
         // via the enum in validateParams (invalid_params naming the valid set).
         throw invalidParam(ctx, 'request_tools', 'surface', 'surface must be one of: verbs, starter, full (got an unrecognized value)', { choices: ['verbs', 'starter', 'full'] });
@@ -285,7 +406,9 @@ const request_tools: Operation = {
         new: requested,
         via: 'request_tools',
       });
-      return { persisted: true, surface: requested, note: 're-issue tools/list to see the new catalog' };
+      if (!ctx.notifyToolListChanged) return { persisted: true, surface: requested, note: 're-issue tools/list to see the new catalog' };
+      const sent = await ctx.notifyToolListChanged().then(() => true, () => false);
+      return { persisted: true, surface: requested, note: sent ? 'tools/list_changed was sent; re-issue tools/list to see the new catalog' : 're-issue tools/list to see the new catalog' };
     }
 
     // A widenable stdio session lists what request_tools {surface} can add, not only what it serves now.
@@ -293,22 +416,12 @@ const request_tools: Operation = {
     const catalogCeiling = session && session.widenAllowed && !session.readOnly ? clampSurface('full') : ceiling;
     const visible = await visibleOpsForCaller(ctx, catalogCeiling);
 
-    const catalog = () => {
-      const groups = new Map<string, Array<{ name: string; one_line: string }>>();
-      for (const op of visible) {
-        // Area names are non-contractual grouping labels (amendment 22).
-        const area = op.area ?? 'other';
-        const bucket = groups.get(area) ?? [];
-        bucket.push({ name: op.name, one_line: firstSentenceOf(op.description) });
-        groups.set(area, bucket);
-      }
-      return [...groups.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([area, tools]) => ({ area, tools }));
-    };
+    const catalog = (full = detailMode === 'full' || (detailMode === undefined && ctx.legacyBridgeCatalog === true)) => buildCatalog(visible, full);
     const catalogNote = session
-      ? 'Call request_tools {tools: ["name", ...]} for full schemas, or {surface: "starter"|"full"} to add those tools to this session (nothing is written).'
-      : 'Call request_tools {tools: ["name", ...]} for full schemas, or {surface: "starter"|"full"} to persist a wider tool surface for your OAuth client (within the server ceiling), then re-issue tools/list.';
+      ? (session.widenAllowed
+        ? 'Call request_tools {tools: ["name", ...]} for full schemas, {area: "name"} or {detail: "full"} for per-tool summaries, or {surface: "starter"|"full"} to add those tools to this session (nothing is written).'
+        : 'Call request_tools {tools: ["name", ...]} for full schemas, or {area: "name"} or {detail: "full"} for per-tool summaries.')
+      : 'Call request_tools {tools: ["name", ...]} for full schemas, {area: "name"} or {detail: "full"} for per-tool summaries, or {surface: "starter"|"full"} to persist a wider tool surface for your OAuth client (within the server ceiling), then re-issue tools/list.';
 
     // ── descriptor branch (D5: read-only) ───────────────────────────────
     if (p.tools !== undefined) {
@@ -349,8 +462,25 @@ const request_tools: Operation = {
       if (ctx.revealTools) {
         // A widenable session's catalog reaches past what it serves; only tools it can call now are listed.
         const callable = catalogCeiling === ceiling ? visibleSet : new Set((await visibleOpsForCaller(ctx, ceiling)).map(o => o.name));
-        const reachable = picked.filter(o => callable.has(o.name)).map(o => o.name);
+        const reachableOps = picked.filter(o => callable.has(o.name));
+        const reachable = reachableOps.map(o => o.name);
         const outside = picked.filter(o => !callable.has(o.name)).map(o => `\`${o.name}\``);
+        const reload = midTurnReloadNote(ctx);
+        if (reload) {
+          // Only a tool the client's latest tools/list answer carried is callable now; anything else waits for its next tool list.
+          const served = ctx.toolAccess?.servedToClient, isListed = ctx.toolAccess?.isListed;
+          const grows = isListed ? (await Promise.all(reachableOps.map(o => isListed(o)))).some(listed => !listed) : reachable.length > 0;
+          if (reachable.length) ctx.revealTools(reachable);
+          const tick = (names: string[]) => names.map(n => `\`${n}\``).join(', ');
+          const fresh = reachable.filter(n => !served?.(n)), already = reachable.filter(n => served?.(n) === true);
+          const parts = [
+            fresh.length ? `${tick(fresh)} ${fresh.length === 1 ? 'is' : 'are'} now listed by this server${grows ? ' (tools/list_changed was sent)' : ''}.` : '',
+            already.length ? `${tick(already)} ${already.length === 1 ? 'is' : 'are'} already in your tool list; call ${already.length === 1 ? 'it' : 'them'} directly.` : '',
+            outside.length ? `${outside.join(', ')} ${outside.length === 1 ? 'is' : 'are'} outside this session's '${ceiling}' surface, so ${outside.length === 1 ? 'it is' : 'they are'} not listed; request_tools {"surface":"full"} adds ${outside.length === 1 ? 'it' : 'them'} to this session.` : '',
+            fresh.length || outside.length ? reload : '',
+          ];
+          return { tools: buildToolDefs(picked, { strictParams }), listed: !outside.length, note: parts.filter(Boolean).join(' ') };
+        }
         if (reachable.length) ctx.revealTools(reachable);
         if (!outside.length) return { tools: buildToolDefs(picked, { strictParams }), listed: true, note: 'These tools are now in your tool list (tools/list_changed was sent); call them directly.' };
         return {
@@ -361,7 +491,24 @@ const request_tools: Operation = {
       return { tools: buildToolDefs(picked, { strictParams }) };
     }
 
-    // ── catalog branch (no args) ────────────────────────────────────────
+    // ── single-area drill-down ({area}) ─────────────────────────────────
+    if (p.area !== undefined) {
+      const requestedArea = typeof p.area === 'string' ? p.area.trim().toLowerCase() : '';
+      const areaOps = requestedArea ? visible.filter(op => (op.area ?? 'other') === requestedArea) : [];
+      if (areaOps.length > 0) {
+        return { catalog: buildCatalog(areaOps, detailMode !== 'summary'), total_tools: areaOps.length, note: catalogNote };
+      }
+      const visibleAreas = [...new Set(visible.map(op => op.area ?? 'other'))].sort();
+      const nearest = requestedArea ? suggestNearest(requestedArea, visibleAreas) : null;
+      return {
+        ...(nearest ? { did_you_mean: [nearest] } : {}),
+        catalog: catalog(),
+        total_tools: visible.length,
+        note: `${requestedArea ? 'No callable tools in that area. ' : ''}${nearest ? 'The closest available area is in did_you_mean; the' : 'The'} catalog lists every tool you can call. ${catalogNote}`,
+      };
+    }
+
+    // ── catalog branch (no args or {detail}) ────────────────────────────
     return { catalog: catalog(), total_tools: visible.length, note: catalogNote };
   },
 };

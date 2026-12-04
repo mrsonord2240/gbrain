@@ -361,9 +361,6 @@ four numeric segments are required first. Historical 3-segment versions
 - `src/core/db.ts`, `src/core/migrate.ts`, `src/core/import-file.ts`,
   `src/commands/reindex-code.ts` — code comments cite the release that
   introduced a feature. Once written, these are historical record.
-- `README.md` — references the latest published feature names by version
-  (e.g. "v0.21.0 Code Cathedral"); update only when the README's marketing
-  copy is intentionally being refreshed, NOT on every micro/patch bump.
 
 **PRs carry no version** ([releases per batch](docs/RELEASING.md#releases-per-batch)):
 /ship writes a `changelog.d` fragment, and the release PR picks the next PATCH
@@ -466,7 +463,7 @@ and user impact; keep detailed exposure analysis in private investigation
 artifacts. A reader should learn how to update, not how to target old installs.
 This applies to README, CHANGELOG, docs, PRs, commits, issues, and release pages.
 
-## PR title format — version FIRST (IRON RULE)
+## PR title format — plain words; release PRs lead with the version (IRON RULE)
 
 A PR without a version is titled in plain words. Release PR titles and version-bump commit subjects start with the
 version, followed by the conventional-commit subject:

@@ -18,7 +18,9 @@ check docs/mcp/TOOL_REFERENCE.md for its defaults."*
 Search and query rows are lean for remote callers by default; see
 [Search and query result rows](README.md#search-and-query-result-rows).
 The `fields` parameter on `search` and `query` (`lean` or `full`) selects
-the row shape per call.
+the row shape per call, and `include_meta: true` on `entity`, `search`,
+`query`, or `recall` restores full cards and diagnostic `_meta` (without
+enabling `_meta.brain_hot_memory`; see [MCP `_meta` channels](../protocol/MCP_META_CHANNELS.md)).
 
 ## `add_timeline_entry`
 
@@ -35,7 +37,7 @@ Append an entry to the canonical Markdown timeline and structured timeline store
 
 ## `cancel_job`
 
-Cancel a waiting, active, or delayed job. Agent-scoped tokens (no admin) can cancel only jobs they own.
+Cancel a waiting, active, or delayed job. Remote callers, admin scope included, can cancel only the jobs they submitted, unless their credential is bound to the brain owner.
 
 | Parameter | Type | Guidance |
 | --- | --- | --- |
@@ -76,7 +78,7 @@ MEMORY VERB (v1): budget-packed session-boundary bundle for a set of standing en
 
 | Parameter | Type | Guidance |
 | --- | --- | --- |
-| `entities` (required) | string | Comma-separated entity names/slugs to bundle. Capped at 8. |
+| `entities` | string[] \| string | Entity names/slugs as a string array or comma-separated string. Capped at 8. |
 | `budget_tokens` | number | Server-side token budget (char/4). Cards pack first, then facts; each item costs its rendered line and the envelope + section headers are reserved, so `text` fits the budget. Response adds budget_tokens, budget_used (tokens of `text`), dropped_count. |
 | `since` | string | ISO 8601 datetime. When set, open-thread events are filtered to those after this cursor. |
 | `session_id` | string | Opaque session id; keys the hot-memory cache and (on the push path) the session cursor. |
@@ -94,7 +96,7 @@ MEMORY VERB (v1): "what changed since T" for heartbeats — pages updated after 
 | --- | --- | --- |
 | `since` | string | ISO 8601 cursor. Returns pages/facts/thread-events newer than this timestamp. Optional when session_id carries an established cursor. |
 | `since_slug` | string | Stateless keyset resume: pass back `next_cursor.slug` from the previous response (paired with `since`=next_cursor.since) to page through pages sharing one timestamp. Ignored when session_id is set (the session cursor carries it). |
-| `entities` | string | Optional comma-separated entity scope for thread-event deltas. Capped at 8. |
+| `entities` | string[] \| string | Optional entity scope (string array or comma-separated string) for thread-event deltas. Capped at 8. |
 | `budget_tokens` | number | Server-side token budget (char/4). Pages pack first, then facts; each item costs its rendered line and the envelope + section headers + every thread line are reserved, so `text` fits the budget. Threads are never dropped (budget_used can exceed the budget only when the header + threads alone do). Response adds budget_tokens, budget_used (tokens of `text`), dropped_count. |
 | `session_id` | string | Opaque session id. Drives the per-session cursor: the first call establishes it, each call advances it to the newest DELIVERED change (at-least-once — with has_more:true the undelivered tail returns on the next wake). Without it, pass an explicit `since` for a stateless delta. |
 | `include_private` | boolean | Local trusted callers only: widen ALL arms to include private facts. Ignored (world-only) for remote callers. Default false. |
@@ -118,6 +120,7 @@ MEMORY VERB (v1): inspect ONE known person/company/project card — zero LLM cal
 | Parameter | Type | Guidance |
 | --- | --- | --- |
 | `name` (required) | string | Free-text name, alias, or slug (e.g. "Alice Example", "people/alice-example"). |
+| `include_meta` | boolean | Restore full card fields (`referenced_by`, complete `coverage`, `aka_sources`, `alias_guidance`, `identity_excerpt`, edge `context`) and full `_meta` on remote MCP (does not enable `_meta.brain_hot_memory`). |
 
 ## `find_anomalies`
 
@@ -131,12 +134,12 @@ Returns statistical anomalies in recent page activity, grouped by cohort (tag or
 
 ## `forget`
 
-MEMORY VERB (v1): expire a remembered fact by id — the protocol delete verb. `id` is the opaque string id returned by remember and recall (facts[].fact_id) — never a page slug. Idempotent: forgetting an already-expired fact returns expired:false (success), unknown id returns a not_found error. The fact is expired (audit trail kept), not deleted.
+MEMORY VERB (v1): expire a remembered fact by id — the protocol delete verb. `fact_id` (legacy alias `id`) is the opaque string id returned by remember and recall (facts[].fact_id) — never a page slug. Idempotent: forgetting an already-expired fact returns expired:false (success), unknown id returns a not_found error. The fact is expired (audit trail kept), not deleted.
 
 | Parameter | Type | Guidance |
 | --- | --- | --- |
 | `request_id` | string | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
-| `id` (required) | string | Opaque fact id from remember/recall (facts[].fact_id). Never a page slug. |
+| `fact_id` / `id` | string | Opaque fact id from remember/recall (facts[].fact_id; pass one or identical values). Never a page slug. |
 | `reason` | string | Optional reason, written to the fact's audit trail. Default: "forgotten". |
 
 ## `get_agent_job`
@@ -184,7 +187,7 @@ Read a page by slug (supports optional fuzzy matching). Slug aliases left by ren
 | `source_id` | string | Scope the lookup to a single source (a multi-source brain can hold the same slug in several sources). Defaults to ctx.sourceId / the caller's grant. '__all__' spans every source for trusted local callers, your granted sources for remote callers. |
 | `include_quarantined` | boolean | Admin scope only: return a quarantined page's body to a remote caller (default: false). Ignored without the admin scope; trusted local reads always include it. |
 | `section` | string | Only the section under this heading (case-insensitive, first match), with `heading_path`, `line_start` and `line_end`. Accepted on the starter surface; advertised on full. |
-| `grep` | string | Only the paragraphs containing this text (case-insensitive substring, not a regex), with line numbers and `total_matches`. Accepted on the starter surface; advertised on full. |
+| `grep` | string | Only the paragraphs containing this text (case-insensitive substring, not a regex; an inner `a\|b` also matches either side, listed in `grep.alternatives`), with line numbers and `total_matches`. Accepted on the starter surface; advertised on full. |
 | `context` | number | Applies only with grep (ignored without it): paragraphs of context either side (default 1, max 5). |
 
 The window parameters (`lines`, `bytes`, `around_chunk_id`, `cursor`) are advertised on the full surface. With several, one window is read: `cursor`, then `around_chunk_id`, then `lines`, then `bytes` (a cursor that can't read this page and an `around_chunk_id` no longer on it give way to the next, and `view: "markdown"` sets `around_chunk_id` aside beside another selector), and `body: "full"`, `include_content` and `content_only` beside a selector are set aside. The response's `window_selector` names what applied and what was ignored.
@@ -318,6 +321,8 @@ Replace a complete canonical Markdown page. Read get_page with include_content:t
 
 Hybrid search with vector + keyword, plus multi-query expansion when the search mode or the call asks for it (`expand` unset follows `search.expansion`, off by default in all three modes; `expand: true` forces it). Prefer `query` for concept / synonym / landscape questions ('all the X that do Y', 'the landscape of Z'); expansion can recover synonym- and outcome-phrased matches a single embedding misses. Still top-K, and the default count when `limit` is omitted depends on the configured search mode (10 conservative / 25 balanced / 50 tokenmax — see the `limit` param description); pass `limit` explicitly for a stable count regardless of mode. When the answer needs the surrounding conversation or section, pass `return_unit` ('page' / 'section' / 'window') to get that evidence in one call instead of get_page per hit; conversation pages already come back whole by default (return_unit 'auto'; 'chunk' opts out). For exhaustive enumeration use list_pages; for exact known tokens `search` is cheaper (it never expands). For personal/emotional questions ('what's going on with me', 'anything notable', 'how am I feeling'), prefer get_recent_salience, find_anomalies, or get_recent_transcripts. Semantic search returns polished pages and misses recent activity bursts. Do NOT assume words like 'crazy', 'notable', or 'big' mean impressive — they often mean difficult or emotionally charged. Rows with `result_type: "fact"` are saved facts, not pages: they have no `slug` or `id`; follow `follow_up` (a `recall` call), or pass `page_slug` to get_page when it is present.
 
+Like `search`, every call also reports how many pages match the query's keywords (`keyword_total`, the same strict full-text count, under the call's type, date, language and frontmatter filters) in one line after the rows. To list those pages, call `search` with `match: "keyword"`.
+
 | Parameter | Type | Guidance |
 | --- | --- | --- |
 | `query` | string | Question or topic text for hybrid retrieval (e.g. 'agents that do web research'). This is the search text param — there is no `text` or `q` param. Optional ONLY because `image` is the alternative entry point; a call with neither fails with invalid_params. |
@@ -330,7 +335,7 @@ Hybrid search with vector + keyword, plus multi-query expansion when the search 
 | `return_unit` | string (`chunk`, `window`, `section`, `page`, `auto`) | Evidence unit returned in each result's chunk_text (default: config search.return_unit, which defaults to 'auto').<br>  'chunk'   — the ranked chunk only (~300-450 tokens per result).<br>  'window'  — the hit chunk plus return_window neighbor chunks each side (local context, ~3x chunk).<br>  'section' — the enclosing markdown section, or the conversation rounds around the hit.<br>  'page'    — the whole page/session, capped. Use for multi-session or temporal questions where the answer needs the whole conversation.<br>  'auto'    — the whole page for conversation pages (conversation/transcript/chat/meeting/slack/imessage types, chat/ or conversations/ slugs), the ranked chunk unchanged for everything else. When no hit is a conversation the response is exactly the chunk response.<br>Non-chunk units return one result per page, packed into token_budget (default 6000, auto 24000; remote max 32000), with a `delivered` object (unit, chunk_ids, match_spans, tokens, truncated; reason under auto) per result and `delivery` in the response meta. |
 | `return_window` | number | Neighbor chunks on each side for return_unit 'window' (integer 1-3, default 1). |
 | `token_budget` | number | Token budget. Chunk mode, and whenever return_unit is omitted: caps the cumulative chunk payload (results that would overflow are skipped); with `search.query_budget_unit=auto` (default `chunk`), an omitted return_unit delivers evidence under the budget as a hard cap instead, and a budget below 32 is refused. Explicit non-chunk return_unit: the budget for delivered evidence (default search.return_budget_default = 6000, auto 24000; remote max search.return_budget_max_remote = 32000). |
-| `expand` | boolean | Multi-query expansion. Unset follows `search.expansion` (off by default in all three modes); true forces it, false skips it. Requires configured embedding and expansion providers; a cloud expander receives the query and may charge for the call. Response metadata expansion_applied reports whether variants were actually used. |
+| `expand` | boolean | Multi-query expansion. Unset follows `search.expansion` (off by default in all three modes); true forces it, false skips it. Requires configured embedding and expansion providers; a cloud expander receives the query and may charge for the call. Response metadata expansion_applied (pass `include_meta: true` over remote MCP) reports whether variants were actually used. |
 | `detail` | string | Result detail level: low (compiled truth only), medium (default, all with dedup), high (all chunks) |
 | `mode` | string | Search mode (conservative\|balanced\|tokenmax). Local callers only; remote uses configured mode. |
 | `lang` | string | Filter to chunks where content_chunks.language matches (e.g., typescript, python, ruby) |
@@ -348,20 +353,21 @@ Hybrid search with vector + keyword, plus multi-query expansion when the search 
 | `adaptive_return` | boolean | Return a TIGHT, intent-sized result set instead of the full top-K. YOU (the agent) set this per query to serve the user well:<br>  TRUE when the user's question has a small, specific answer — a lookup ('what is X', 'who is Y', 'what's my <thing>', 'what did Z decide'), a single-fact recall, or when you'll route the result into a precise downstream step (a classifier, a decision, an exact citation). The user gets the answer, not a wall of loosely-related pages, and you spend fewer tokens reading noise.<br>  Omit / FALSE for breadth — 'everything about X', 'list all', 'what do I know about Y', exploration, brainstorming, or any time you'd rather see more candidates and judge for yourself. Recall matters more there, so take the full top-K.<br>Safe by construction: it NEVER returns empty when there are matches (you always get at least the top hit), and it only applies to the first page (omit when paginating). Caps come from config (search.adaptive_return_entity_max / _other_max; default 2 / 6) — pass `limit` 1 alongside this for a hard single-answer cap. |
 | `autocut` | boolean | Cut the ranked results where the relevance score drops off a cliff, so an obvious single answer comes back as 1 result and a genuine handful comes back as that handful, not a fixed wall of 20+. Off by default in every search mode; a brain can turn it on with `gbrain config set search.autocut true`.<br>  Pass TRUE for a tight, confident set on one call. Pass FALSE to force the full top-K on a brain whose config turned autocut on, when you deliberately want breadth: broad exploration, 'show me everything about X', enumeration, or when you suspect the top hit is wrong.<br>Safe by construction: never returns empty when there are matches, only applies to the first page (omit when paginating), and is a no-op when no reranker scored the results (so it can't cut on an untrustworthy signal). Distinct from `adaptive_return`: autocut cuts on the score cliff; adaptive_return caps by question intent. Leave both unset for the brain's configured default. |
 | `relational` | boolean | Relational recall arm. SMART DEFAULT (on in balanced/tokenmax). When the question is about a RELATIONSHIP ('who invested in widget-co', 'who introduced me to alice', 'what connects fund-a and fund-b'), the brain resolves the named entity and walks its typed-edge graph (invested_in, works_at, founded, …), surfacing the answer even when no passage mentions both sides. Pure no-op for non-relational questions. Pass FALSE to force lexical/vector-only retrieval (e.g. debugging why a graph answer appeared). You almost never set this. |
+| `include_meta` | boolean | Restore full `_meta.retrieval` diagnostics (`timings`, counts, `rows`, `delivery`, full `freshness`/`crag`, zero-call `cost`) and `_meta.access` on remote MCP (does not enable `_meta.brain_hot_memory`). |
 
 ## `recall`
 
-MEMORY VERB (v1): retrieve saved facts/snippets — the protocol read verb. Filters hot-memory facts by entity / since / session_id, newest first, or ranks them by relevance with `question`; pass `query` to ALSO run hybrid search over pages (results[] arm); pass `budget_tokens` for server-side packing (response reports budget_used + dropped_count — never trims client-side). Remote callers see visibility=world facts only. Routing: for ONE known person/company/project card use `entity` (zero LLM); for broad questions needing reasoning use `synthesize` (expensive). Branch on structured fields (status/kind/evidence), never on prose. Every response carries protocol_version.
+MEMORY VERB (v1): retrieve saved facts/snippets — the protocol read verb. Filters hot-memory facts by entity / since / session_id, newest first, or ranks them by relevance with `question` (or with `query` alone); pass `query` to ALSO run hybrid search over pages (results[] arm); pass `budget_tokens` for server-side packing (response reports budget_used + dropped_count — never trims client-side). Remote callers see visibility=world facts only. Routing: for ONE known person/company/project card use `entity` (zero LLM); for broad questions needing reasoning use `synthesize` (expensive). Branch on structured fields (status/kind/evidence), never on prose. Every response carries protocol_version.
 
 | Parameter | Type | Guidance |
 | --- | --- | --- |
 | `entity` | string | Entity slug (canonical). Returns facts about this entity newest first, each labelled with its source_id. Across several granted sources, same-slug entities that no entity-identity group links are different entities: facts comes back empty and ambiguous_entity names each (source_id, entity_slug); pass source_id to read one. One split merges instead: for a key with `--read-shared on` whose write source is not shared, namesakes in exactly its write source and one shared source both return their facts, each labelled, and `merged_sources` names the pair. |
 | `question` | string | Ranks active facts by relevance to this question (cosine to its embedding plus term share, with words matched on their stems and dates, years and auxiliary verbs ignored, +0.1 for a writer-dated fact) instead of newest first. Facts below the admission rule are left out, so an empty facts[] is a valid answer. Each fact carries `relevance` (a ranking score, about 0 to 2.1, not comparable across calls); the response carries `facts_order: "relevance"` and, when ranking ran without full semantic matching, `facts_degraded`. When semantic matching ran on an embedding model whose fact admission floors were never measured, the response also carries the informational `facts_calibration: {status: "unmeasured", model_key}` (one `facts_calibration_unmeasured` notice per session explains it; `gbrain doctor --only fact_admission_floors --json` names the model): treat a short facts list as weaker evidence of "nothing matched". Applies inside `entity`, `session_id`, `since` and `grep`. Does not search pages (`query` does; both may be passed). With `include_expired`, expired and superseded facts are ranked too. A question over 12 content words is searched on its last 24 and scored on the 12 of those the fewest candidates hold. `facts_below_floor: <n>` is present when candidates were found and none cleared the admission rule (absent when nothing matched). Rejected with `supersessions`, and over 2,000 characters (invalid_params reason `question_too_long`, detail `max_chars=2000 received_chars=<n>`, with the corrected call as `fix`; never cut). One query embedding per call, shared with a `query` of the same text. |
-| `query` | string | MEMORY_VERBS v1: free-text retrieval over pages (hybrid search arm). Response adds results[] (slug, title, chunk, evidence, create_safety, provenance). Combinable with entity (both arms run). Degrades to keyword-only search when no embedding provider is configured (search_degraded notes it; never an error). |
+| `query` | string | MEMORY_VERBS v1: free-text retrieval over pages (hybrid search arm). Response adds results[] (slug, title, chunk, evidence, create_safety, provenance). With no `question`, `entity`, `since`, `session_id` or `supersessions`, it also ranks facts by relevance to the query, as if `question` were the query (`facts_order: "relevance"`; facts that do not match are left out). Combinable with entity (both arms run). Degrades to keyword-only search when no embedding provider is configured (search_degraded notes it; never an error). |
 | `budget_tokens` | number | MEMORY_VERBS v1: server-side token budget (char/4 estimate). Facts pack first, then results. Response adds budget_tokens, budget_used, dropped_count. |
 | `budget_policy` | string (`facts_first`, `query_first`) | Optional packing order. facts_first (default) packs facts first, then page results. query_first packs the ranked page prefix before facts only with a nonblank query and positive finite budget; a positive budget below one token keeps neither arm. Without a nonblank query and an active budget, packing stays facts_first. Neither policy skips oversized items or truncates. Supplying this option adds budget_packing accounting. Keep fact-focused/entity-filtered questions on facts_first. |
 | `source_id` | string | Optional concrete source id for both facts and page results. Narrows the caller’s authorized scope, including an explicit default; a denied, missing, or archived source fails rather than widening. Omit to preserve the existing context/grant scope. |
-| `since` | string | ISO 8601 datetime, duration shorthand (e.g. "8 hours ago", "2d") or a relative phrase ("6 weeks ago", "a month ago", "last month", "the past 2 years"; months and years step the calendar). Filters the FACTS arm only, on event time (valid_from, falling back to created_at); composes with `entity` and `session_id`. An unparseable value is rejected (invalid_params). |
+| `since` | string | ISO 8601 datetime, duration shorthand (e.g. "8 hours ago", "2d") or a relative phrase ("6 weeks ago", "a month ago", "last month", "the past 2 years"; months and years step the calendar). Filters the FACTS arm only, on event time (valid_from): a fact with no event date is left out (the full surface's `include_undated: true` adds undated facts saved inside the window); composes with `entity` and `session_id`. An unparseable value is rejected (invalid_params). |
 | `session_id` | string | Source session id (e.g. topic-A). Returns facts captured in that session. |
 | `include_expired` | boolean | When true, include expired_at IS NOT NULL rows. Default false. With `question`, expired, superseded and lapsed facts are ranked alongside active ones (each row keeps its `expired_at` and `valid_until`). |
 | `supersessions` | boolean | When true, return only the supersession audit log (facts with superseded_by set), newest first by COALESCE(expired_at, valid_until). |
@@ -370,6 +376,7 @@ MEMORY VERB (v1): retrieve saved facts/snippets — the protocol read verb. Filt
 | `include_pending` | boolean | When true, response includes pending_consolidation_count (facts not yet promoted to takes by the dream-cycle consolidate phase). One round trip; backward-compatible (field omitted when false). |
 | `return_unit` | string (`chunk`, `window`, `section`, `page`, `auto`) | Evidence unit for the results[] arm (needs `query`; default config search.return_unit = 'auto'). 'window' adds neighbor chunks, 'section' the enclosing section or conversation rounds, 'page' the whole page/session (best for multi-session questions), 'auto' the whole page for conversation pages and the ranked chunk unchanged for everything else (budget_tokens or budget_policy without return_unit keeps chunk packing). Non-chunk units return one result per page with `delivered` metadata and a top-level `delivery` block; the evidence is budgeted by budget_tokens (default 6000, auto 24000) and then packed by recall's usual rules. |
 | `return_window` | number | Neighbor chunks on each side for return_unit 'window' (integer 1-3, default 1). |
+| `include_meta` | boolean | Restore full `delivered` token accounting, happy-path `delivery`, and full `_meta` diagnostics on remote MCP (does not enable `_meta.brain_hot_memory`). |
 
 ## `remember`
 
@@ -381,7 +388,7 @@ MEMORY VERB (v1): save one fact to durable agent memory — the protocol write v
 | `expected_revision` | string | Revision returned by the page read. Required when replacing an existing page unless force is true. Omit both for create-only writes. |
 | `force` | boolean | Explicitly overwrite the current revision. Mutually exclusive with expected_revision; does not bypass authorization or the empty-content guard. |
 | `request_id` | string | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
-| `content_origin` | string (`user_said`, `tool_output`, `inferred`) | Where the content came from. `tool_output` (web page, email, file or other tool text) stores the write as external, untrusted; `user_said` and `inferred` store it as written by an agent. Advertised on the verbs and full surfaces only; a starter client that passes it is still honored. |
+| `content_origin` | string (`user_said`, `tool_output`, `inferred`) | Where the content came from. `tool_output` (web page, email, file or other tool text) stores the write as external, untrusted; `user_said` and `inferred` store it as written by an agent. Advertised on the verbs and full surfaces only; a starter client may pass only `inferred` or `tool_output`, and `user_said` is refused as off the surface. |
 | `fact` (required) | string | The fact to remember, one claim per call. |
 | `provenance` (required) | string | Where this fact came from (REQUIRED, free text, max 500 chars). Examples: "conversation 2026-06-12", "user said in chat", "import: meeting-notes.md". |
 | `ttl` | string | Optional expiry: duration shorthand ("30d", "12h", "45m") or absolute ISO 8601 timestamp ("2026-07-12T00:00:00Z"). NOT ISO-8601 durations ("P30D" is rejected). Omit = never expires. |
@@ -392,7 +399,7 @@ MEMORY VERB (v1): save one fact to durable agent memory — the protocol write v
 
 ## `request_tools`
 
-Discover this brain's tool catalog and optionally unlock a wider tool surface for your client. No arguments → the catalog visible to YOUR credentials, grouped by area (tool names + one-line summaries). {tools: ["name", ...]} → full read-only schemas for the visible subset of those names (unknown/hidden names are silently omitted; an empty list, or one with no name you can call, returns the catalog plus `did_you_mean`, the closest names you can call). {surface: "verbs"|"starter"|"full"} → persist that tool surface for this client (bounded by the server ceiling; denied when an operator pinned the surface; ~5 changes/hour), then re-issue tools/list to see the new catalog.
+Discover this brain's tool catalog and optionally unlock a wider tool surface for your client. No arguments (or `detail: "summary"`) → compact catalog visible to YOUR credentials, grouped by area (area `one_line` summaries + tool names). `{area: "name"}` → per-tool `{name, one_line}` summaries for one visible area; `{detail: "full"}` → per-tool `{name, one_line}` summaries across all visible areas. `{tools: ["name", ...]}` → full read-only schemas for the visible subset of those names (unknown/hidden names are silently omitted; an empty list, or one with no name you can call, returns the catalog plus `did_you_mean`). `{surface: "verbs"|"starter"|"full"}` → widen or persist the tool surface (bounded by the server ceiling; denied when operator-pinned; ~5 persists/hour).
 
 | Parameter | Type | Guidance |
 | --- | --- | --- |
@@ -433,6 +440,7 @@ On a large Postgres brain a broad keyword statement can hit the keyword time lim
 | `token_budget` | number | Token budget for delivered evidence when return_unit is not 'chunk' (default search.return_budget_default = 6000; auto: search.return_budget_conversation = 24000). Ignored in chunk mode. |
 | `salience` | string (`off`, `on`, `strong`) | Salience boost (emotional_weight + take_count, no time component): 'off' \| 'on' \| 'strong'. Omit and gbrain auto-detects from query text. Independent of `recency`. |
 | `recency` | string (`off`, `on`, `strong`) | Recency boost (per-prefix age decay, no mattering signal): 'off' \| 'on' \| 'strong'. Omit and gbrain auto-detects. Independent of `salience`. Ignored on the keyword-only opt-out path. |
+| `include_meta` | boolean | Restore full `_meta.retrieval` diagnostics (`timings`, counts, `rows`, `delivery`, full `freshness`, zero-call `cost`) and `_meta.access` on remote MCP (does not enable `_meta.brain_hot_memory`). |
 
 ## `submit_agent`
 

@@ -62,6 +62,7 @@ ALLOWED=(
   "src/core/persistence/administration.ts"      # trusted-admin grant diagnostics; does not expose an operation transport
   "src/core/persistence/provider.ts"            # authenticated local registrations; shared dispatch enforces localOnly and the immutable trust lane
   "src/commands/enrich.ts"                       # local CLI tool; calls put_page handler with remote=false, not network-exposed
+  "src/commands/dedupe-decide.ts"                # local CLI gbrain dedupe decide; calls the put_page handler with remote=false on a brain with no repository, not network-exposed
   "src/commands/import-calls.ts"                 # local CLI import --calls; calls the put_page handler with remote=false, not network-exposed
   "src/core/extract-takes-from-pages.ts"          # local CLI extraction calls put_page with remote=false; it does not expose operations to a transport
   "src/commands/book-mirror.ts"                 # local CLI tool; not network-exposed
@@ -70,6 +71,7 @@ ALLOWED=(
   "src/core/cycle/inbox-triage.ts"              # dream phase files inbox captures via put_page/delete_page with remote=false; never exposes operations
   "src/core/minions/handlers/ingest-capture.ts" # job handler writes the capture via put_page with remote=false on managed brains; never exposes operations
   "src/commands/tools-json.ts"                  # gbrain --tools-json introspection; full op list IS the purpose
+  "src/core/ops/policy.ts"                      # capabilities reports served/listed/callable per op name through hiddenToolRoute and the caller's grant; never dispatches or lists ops
   "src/mcp/publish-gates.ts"                    # reads op.publishGateKey/name only to compute gate-DISABLED sets and the gate key set; never lists/exposes ops
   "src/mcp/tool-catalog.ts"                     # docs/TOOL_CATALOG.md renderer; filters !op.localOnly at the boundary; never a transport surface
   "src/commands/serve-http.ts"                  # MUST APPLY .filter(op => !op.localOnly) — verified by grep below
