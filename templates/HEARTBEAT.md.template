@@ -15,7 +15,7 @@ What the agent checks and when. Each job reads the relevant skill file and runs 
 - Calendar lookahead
 - Open threads from yesterday
 
-### Every 15 minutes
+### Every 30 minutes
 - Brain sync: `gbrain sync --no-pull && gbrain embed --stale`
 
 ### Daily
