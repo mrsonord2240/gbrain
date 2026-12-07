@@ -485,6 +485,7 @@ export function entityRefPasses(content: string): EntityRef[][] {
   const qualPattern = new RegExp(QUALIFIED_WIKILINK_RE.source, QUALIFIED_WIKILINK_RE.flags);
   refs = passes[2];
   while ((match = qualPattern.exec(stripped)) !== null) {
+    if (isBracketedMarkdownLabel(stripped, match.index + match[0].length)) continue;
     const sourceId = match[1];
     let slug = stripEscapedPipeTail(match[2].trim());
     if (!slug) continue;
@@ -503,6 +504,7 @@ export function entityRefPasses(content: string): EntityRef[][] {
   const wikiPattern = new RegExp(WIKILINK_RE.source, WIKILINK_RE.flags);
   refs = passes[3];
   while ((match = wikiPattern.exec(unmasked)) !== null) {
+    if (isBracketedMarkdownLabel(stripped, match.index + match[0].length)) continue;
     let slug = stripEscapedPipeTail(match[1].trim());
     if (!slug) continue;
     if (slug.includes('://')) continue;
@@ -535,6 +537,7 @@ export function entityRefPasses(content: string): EntityRef[][] {
   const genericPattern = new RegExp(WIKILINK_GENERIC_RE.source, WIKILINK_GENERIC_RE.flags);
   refs = passes[4];
   while ((match = genericPattern.exec(genericMasked)) !== null) {
+    if (isBracketedMarkdownLabel(stripped, match.index + match[0].length)) continue;
     let slug = stripEscapedPipeTail(match[1].trim());
     if (!slug) continue;
     if (slug.includes('://')) continue;
@@ -546,6 +549,17 @@ export function entityRefPasses(content: string): EntityRef[][] {
   }
 
   return passes;
+}
+
+/**
+ * A `[[...]]` span immediately followed by `(` is a markdown link whose label
+ * happens to sit in brackets, not a wikilink: `[[1]](https://x/#fn1)` (a
+ * footnote marker) or `![[Uncaptioned image]](https://x/a.png)` (an image
+ * whose alt text is bracketed), as web clippers emit them. Treating the inner
+ * text as a page name records a dead link to "1" or "Uncaptioned image".
+ */
+function isBracketedMarkdownLabel(text: string, matchEnd: number): boolean {
+  return text.charCodeAt(matchEnd) === 40; // '('
 }
 
 /**
@@ -1157,6 +1171,7 @@ export function extractMarkdownLinks(content: string, positions = false): { name
 
   const wikiPattern = /\[\[([^|\]]+?)(?:\|[^\]]*?)?\]\]/g;
   while ((match = wikiPattern.exec(content)) !== null) {
+    if (isBracketedMarkdownLabel(content, match.index + match[0].length)) continue;
     const rawPath = match[1].trim();
     if (rawPath.includes('://')) continue;
     const hashIdx = rawPath.indexOf('#');
