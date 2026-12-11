@@ -160,7 +160,13 @@ export async function runJobsWork({ args, engine, queue }: JobsCommandContext): 
       reportWorkerConfiguration(error);
       process.exit(WORKER_EXIT_CONFIGURATION);
     }
-    console.error('[health] Worker readiness is temporarily unavailable; no jobs were admitted. The supervisor will retry.');
+    const { redactConnectionInfo } = await import('../../core/audit/redact-connection-info.ts');
+    const reason = redactConnectionInfo(error instanceof Error ? error.message : String(error));
+    console.error(`[health] Worker readiness is temporarily unavailable (${reason}); no jobs were admitted. The supervisor will retry.`);
+    // NSSM restarts a failed worker after ~3 s, and each start reconnects to the database. While a
+    // lane stays down that was ~17k starts a day (2026-12-11), so wait before handing back.
+    const backoffMs = Number(process.env.GBRAIN_WORKER_READINESS_BACKOFF_MS ?? 60_000);
+    if (backoffMs > 0) await new Promise(resolve => setTimeout(resolve, backoffMs));
     process.exit(1);
   }
 
