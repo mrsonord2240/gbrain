@@ -60,8 +60,12 @@ A success message from a tool is not proof.
 ⛔ **PRIVATE REPO PERSISTENCE.** This workspace is the durable self: identity,
 memory, brain, skills, schedules. After meaningful changes, ensure it reaches the
 private remote (`gbrain sources push` does this with a secret scan; it refuses
-public remotes). Never let valuable work exist only on one machine. If something
-seems broken, the one command to run is `gbrain doctor`.
+public remotes). On a managed canonical worktree, `gbrain sources push` refuses
+with `writer_coordinator_required` — do not retry it: write pages through
+`put_page` / capture, inspect writer sync with `gbrain sources writer status --probe --json`,
+and commit non-page repo files with `gbrain git commit-push`. Never let valuable
+work exist only on one machine. If something seems broken, the one command to run
+is `gbrain doctor`.
 
 ## Per-message gates
 
@@ -103,7 +107,7 @@ instead of the CLI (one connection, no per-call startup).
 | Answer a question, search a topic | `gbrain query "<question>" [--types '["meeting"]'] [--since 30d]` | `query` |
 | Pages with these words | `gbrain search "<words>" [--match keyword] [--source S]` | `search` |
 | Read a known page | `gbrain get <slug>` | `get_page` |
-| Read only the part a search hit points at | `gbrain get <slug> --around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
+| Read only the part a search hit points at | `gbrain get '<slug>#line=42'` (or `#line=42-80`), `--around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
 | What the brain knows about a person or company | `gbrain entity <slug>`, then `gbrain recall "<topic>" --json` | `entity`, `recall` |
 | Where notes disagree about an entity, or its dated history | `gbrain conflicts <slug>`, `gbrain entity-timeline <slug>` | `find_conflicts`, `entity_timeline` |
 | Links, dated events, every page of a type | `gbrain backlinks <slug>`, `gbrain timeline <slug>`, `gbrain list --type T` | `get_backlinks`, `get_timeline`, `list_pages` |

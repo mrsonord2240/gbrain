@@ -1,7 +1,7 @@
 import { alsoPrefixes } from './slug-params.ts';
 import { funnelPassThrough } from '../funnel.ts';
 import { suffixedSlugDryRun } from '../persistence/suffixed-slug.ts';
-import { AGENT_CONTENT_PARAMS, PAGE_MUTATION_PARAMS, CAPTURE_EVENT_PARAMS, CAPTURE_CLI_PROVENANCE_PARAMS, REASON_PARAM, WRITE_WAIT_PARAM } from '../persistence/params.ts';
+import { AGENT_CONTENT_PARAMS, PAGE_MUTATION_PARAMS, CAPTURE_EVENT_PARAMS, CAPTURE_CLI_PROVENANCE_PARAMS, REASON_PARAM, REFUSE_LOWERING_PARAM, WRITE_WAIT_PARAM } from '../persistence/params.ts';
 import { assertPurgeParams } from '../persistence/purge-params.ts';
 /**
  * Page CRUD operation cluster — pure move from operations.ts (v0.46.x
@@ -19,7 +19,7 @@ import { PageSnapshotAmbiguousError, type PageSnapshot } from '../page-state/typ
 import { serializePageToMarkdown } from '../markdown.ts';
 import { pageTrustForRead, projectFetchText, projectGetPage, quotedPageMeta, readQuarantined, resolvePageQuoteFlags, unverifiedOriginNotice } from './get-page-projection.ts';
 import { assertLargePageAdmission } from '../persistence/large-page-guard.ts';
-import { assertFullReadFits, bodyBytes, bodyStripsFor, fetchWindowResult, GET_PAGE_BODY_PARAMS, inlineBodyBytes, parseBodyRequest, partialBodyStrips, readPartialBody, segmentedFullReadError, authorizedReadPin } from './get-page-body.ts';
+import { assertFullReadFits, bodyBytes, bodyStripsFor, fetchWindowResult, GET_PAGE_BODY_PARAMS, hasVisibleSoftDeletedPage, inlineBodyBytes, inspectSlugLineAnchor, parseBodyRequest, partialBodyStrips, readHistoricalWithLineAnchor, readPartialBody, resolveSlugLineAnchor, segmentedFullReadError, authorizedReadPin } from './get-page-body.ts';
 import { keepRoomBody } from '../access/page-items.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
 import { MIN_TRUST_PARAM } from '../eligibility/policy.ts';
@@ -34,6 +34,7 @@ import { sanitizeRemoteBody } from '../remote-body.ts';
 import { getContentFlag } from '../quarantine.ts';
 import { fileHeldField, readHeldPages } from '../persistence/held-reads.ts';
 import { bumpLastRetrievedAt } from '../last-retrieved.ts';
+import { redactRetrievalOutput } from '../search/output-redaction.ts';
 import { callerIsOwner, ownerFenceView, resolveExcludePrivatePages, isPrivatePage, findPrivateOnlySlugs, isPrivatePageForCaller } from '../search/private-visibility.ts';
 import { heldRowsForCaller } from '../eligibility/fence-overlay.ts';
 import { unquoteAnyTranscriptText } from '../search/transcript-quote.ts';
@@ -125,43 +126,31 @@ const get_page: Operation = {
     as_of: AS_OF_PARAM,
   },
   handler: async (ctx, p) => {
-    if (p.as_of !== undefined) return getPageAsOf(ctx, p);
-    if (p.known_as_of !== undefined) return getPageKnownAsOf(ctx, p);
-    const slug = p.slug as string;
+    const rawSlug = p.slug as string;
+    const anchorInfo = typeof rawSlug === 'string' ? inspectSlugLineAnchor(rawSlug) : { kind: 'none' as const };
+    if (p.as_of !== undefined) return anchorInfo.kind === 'none' ? getPageAsOf(ctx, p) : readHistoricalWithLineAnchor(ctx, p, anchorInfo, getPageAsOf);
+    if (p.known_as_of !== undefined) return anchorInfo.kind === 'none' ? getPageKnownAsOf(ctx, p) : readHistoricalWithLineAnchor(ctx, p, anchorInfo, getPageKnownAsOf);
     const fuzzy = (p.fuzzy as boolean) || false;
     const includeDeleted = (p.include_deleted as boolean) === true;
-    // Large pages: resolve the body mode first, so a malformed selector fails before any read.
-    const bodyRequest = parseBodyRequest(ctx, p);
-    const contentOnly = p.content_only === true;
-    const includeContent = p.include_content === true;
-    const includeTimelineEntries = (p.include_timeline_entries as boolean) === true;
-    // #4329: honor a per-call source_id (pre-fix it was silently dropped).
-    // resolveRequestedScope (inside federatedSearchScope) enforces the remote
-    // caller's grant on the explicit value.
+    const contentOnly = p.content_only === true, includeContent = p.include_content === true, includeTimelineEntries = (p.include_timeline_entries as boolean) === true;
+    const plainReq = anchorInfo.kind === 'none' ? parseBodyRequest(ctx, p) : undefined;
     const sourceIdParam = parseSourceIdParam(p.source_id, 'get_page', { allowAll: true });
-    // #1393: route BOTH the exact-match read and the fuzzy resolveSlugs through
-    // the canonical precedence ladder (federated array > scalar > nothing). The
-    // exact path previously used scalar `ctx.sourceId` only, so a remote client
-    // with a federated `allowedSources` grant (and no single ctx.sourceId) got
-    // an UNSCOPED exact lookup — a cross-source read of any page by slug. getPage
-    // now honors sourceIds[] (both engines), so the same scope closes both paths.
-    // #3242: federatedSearchScope (not bare sourceScopeOpts) so an unqualified
-    // read sees pages in `federated: true` sources, matching search/query.
+    // #1393/#3242/#4329/#4620: federated scope + live source check + private exclusion before any read.
     const sourceOpts = federatedSearchScope(ctx, sourceIdParam);
-    // #4620: an explicit source_id must name a live source (after the grant check).
     await assertExplicitSourceLive(ctx, sourceIdParam);
     const fuzzyScope = sourceOpts;
-
-    // #4352 remediation: untrusted callers never read `visibility: private`
-    // bodies — the same resolveExcludePrivatePages gate search/recall/entity
-    // already apply (trusted local + the operator opt-outs resolve to false).
-    // A gated private page behaves exactly like a missing one (no existence
-    // oracle), composing with — not replacing — the source-grant scope above.
     const excludePrivate = await resolveExcludePrivatePages(ctx.engine, ctx.remote);
-
-    let snapshot = await (await import('./get-page-twin.ts')).resolvePreferredPageSnapshot(ctx, slug, { snapshot: await ctx.engine.readPageSnapshot(slug, { includeDeleted, excludePrivate, ...sourceOpts, resolveAlias: true }), sourceIdParam, sourceOpts, includeDeleted, excludePrivate, minTrust: p.min_trust });
-    let page = snapshot?.page ?? null;
-    if (page && excludePrivate && isPrivatePageForCaller(page)) page = null;
+    const resolved = anchorInfo.kind === 'none' ? null : await resolveSlugLineAnchor(ctx, p, rawSlug, anchorInfo, { includeDeleted, excludePrivate, sourceIdParam, sourceOpts });
+    const slug = resolved ? resolved.slug : rawSlug;
+    const req = (resolved?.bodyRequest ?? plainReq)!;
+    let snapshot: PageSnapshot | null = resolved?.snapshot ?? null;
+    let page: Page | null = resolved?.page ?? null;
+    const precheckedReadable = resolved?.readable;
+    if (!page) {
+      snapshot = await (await import('./get-page-twin.ts')).resolvePreferredPageSnapshot(ctx, slug, { snapshot: await ctx.engine.readPageSnapshot(slug, { includeDeleted, excludePrivate, ...sourceOpts, resolveAlias: true }), sourceIdParam, sourceOpts, includeDeleted, excludePrivate, minTrust: p.min_trust });
+      page = snapshot?.page ?? null;
+      if (page && excludePrivate && isPrivatePageForCaller(page)) page = null;
+    }
     let resolved_slug: string | undefined = page && page.slug !== slug ? page.slug : undefined;
 
     if (!page && fuzzy) {
@@ -199,9 +188,11 @@ const get_page: Operation = {
           // Diagnostic only — a probe failure must never mask the real error.
         }
       }
-      throw pageNotFoundError(ctx, slug, { includeDeleted, sourceIdParam, elsewhereSource });
+      const softDeletedSource = !includeDeleted && elsewhereSource === undefined
+        ? await hasVisibleSoftDeletedPage(ctx, slug, { sourceIdParam, sourceOpts, excludePrivate, minTrust: p.min_trust }) : null;
+      throw pageNotFoundError(ctx, slug, { includeDeleted, sourceIdParam, elsewhereSource, softDeletedExists: softDeletedSource !== null, softDeletedSource: softDeletedSource ?? undefined, minTrust: typeof p.min_trust === 'string' ? p.min_trust : undefined, body: typeof p.body === 'string' ? p.body : undefined });
     }
-    const readable = await pageTrustForRead(ctx, page, p.min_trust); // #5575: below the read floor reads as missing
+    const readable = precheckedReadable ?? await pageTrustForRead(ctx, page, p.min_trust); // #5575: below the read floor reads as missing
     if (!readable) throw pageNotFoundError(ctx, slug, { includeDeleted, sourceIdParam });
 
     // v0.37.0 (D11): op-layer write-back for the `last_retrieved_at` stale
@@ -236,34 +227,38 @@ const get_page: Operation = {
     // Opt-in (include_content: true): get_page is the most-called read op, and
     // `content` roughly duplicates compiled_truth + timeline — always emitting
     // it would double every reader's payload for the round-trip minority.
-    const timelineEntries = includeTimelineEntries
-      ? await quoteTimelineRows(ctx, page.slug, await stampRowTrust(ctx.engine, 'timeline_entries', await ctx.engine.getTimeline(page.slug, { ...await readPolicyOpts(ctx, { sourceId: page.source_id }), eligibility: readable.eligibility }), e => e.id)) : undefined;
+    const quarantined = readQuarantined(ctx, page, p.include_quarantined === true); // #6259
+    let timelineEntries;
+    if (includeTimelineEntries && !quarantined?.body_omitted) {
+      const entries = await ctx.engine.getTimeline(page.slug, { ...await readPolicyOpts(ctx, { sourceId: page.source_id }), eligibility: readable.eligibility });
+      const rows = await quoteTimelineRows(ctx, page.slug, await stampRowTrust(ctx.engine, 'timeline_entries', entries, e => e.id));
+      timelineEntries = redactRetrievalOutput(rows, {}, { uncapped: true }).results;
+    }
     // Read-only, over the same visibility-filtered body the reader gets.
     const lineGrammar = p.grammar_diagnostics !== true ? undefined : await (await import('../line-grammar-report.ts')).grammarDiagnosticsForPage(ctx.engine, page, visibleBody);
-    const quarantined = readQuarantined(ctx, page, p.include_quarantined === true); // #6259
     unverifiedOriginNotice(ctx, page, readable.trust); const quoteFlags = await resolvePageQuoteFlags(ctx, page, readable.trust); // GST-4961
     const fenceHeld = (await (await import('../generations/fence.ts')).fenceHoldEntries(ctx.engine, [page.source_id], { slug: page.slug }).catch(() => [])).map(({ source_id: _s, slug: _g, ...hold }) => hold); const fileHeld = { ...(held ? { file_held: fileHeldField(held, isUntrustedReader) } : {}), ...(fenceHeld.length ? { fence_held: fenceHeld } : {}) };
     const segmented = isSegmentedPage(page);
     // GBRA-217 (B7): a current page not in force today says so; a page with no valid_from / valid_until reads as before.
     const validTime = currentValidTime(page.frontmatter as Record<string, unknown> | null);
     const pin = authorizedReadPin(ctx, page, snapshot!.bodyGeneration, p.min_trust, () => pageNotFoundError(ctx, slug, { includeDeleted, sourceIdParam }));
-    const whole = bodyRequest.mode === 'full'
-      || (bodyRequest.mode === 'auto' && !segmented && bodyBytes(visibleBody) <= await inlineBodyBytes(ctx));
+    const whole = req.mode === 'full'
+      || (req.mode === 'auto' && !segmented && bodyBytes(visibleBody) <= await inlineBodyBytes(ctx));
     if (!whole) {
       const partial = await readPartialBody(ctx, { page, visibleBody, revision: snapshot!.revision, tags, quarantined, trust: readable.trust, pin, ...quoteFlags,
         extras: { ...(quarantined ? { quarantined } : {}), ...(timelineEntries ? { timeline_entries: timelineEntries } : {}), ...fileHeld,
-          ...(resolved_slug ? { resolved_slug } : {}), ...(content_flag ? { content_flag } : {}), ...(validTime ? { valid_time: validTime } : {}) } }, bodyRequest);
-      const strips = partialBodyStrips(ctx, { page, visibleBody, pin, revision: snapshot!.revision }, bodyRequest);
+          ...(resolved_slug ? { resolved_slug } : {}), ...(content_flag ? { content_flag } : {}), ...(validTime ? { valid_time: validTime } : {}) } }, req);
+      const strips = partialBodyStrips(ctx, { page, visibleBody, pin, revision: snapshot!.revision }, req);
       const out = lineGrammar ? { ...partial, line_grammar: lineGrammar } : partial;
       return strips ? keepRoomBody(out, strips) : out;
     }
-    if (segmented) throw await segmentedFullReadError(ctx, page, bodyRequest, { ...pin, revision: snapshot!.revision });
+    if (segmented) throw await segmentedFullReadError(ctx, page, req, { ...pin, revision: snapshot!.revision });
     const projected = projectGetPage(visibleBody, {
       revision: snapshot!.revision, tags, includeContent, contentOnly, resolved_slug, content_flag, quarantined, trust: readable.trust, ...quoteFlags, remote: ctx.remote !== false,
       ...(timelineEntries ? { timeline_entries: timelineEntries } : {}),
       ...fileHeld,
     });
-    if (ctx.remote !== false) await assertFullReadFits(ctx, visibleBody, projected, bodyRequest);
+    if (ctx.remote !== false) await assertFullReadFits(ctx, visibleBody, projected, req);
     const withValidTime = validTime ? { ...projected, valid_time: validTime } : projected;
     return keepRoomBody(lineGrammar ? { ...withValidTime, line_grammar: lineGrammar } : withValidTime, bodyStripsFor(ctx, page, visibleBody));
   },
@@ -362,6 +357,7 @@ const put_page: Operation = {
     allow_empty: { type: 'boolean', required: false, description: 'Allow an empty page.', fullSurfaceOnly: true },
     allow_shrink: { type: 'boolean', required: false, description: 'Allow content under half a >256 KB page. To add text use append_page, not a re-put; a page over one request goes by begin_page_upload.', fullSurfaceOnly: true },
     drop_timeline: { type: 'boolean', required: false, description: 'No Timeline in content: delete its entries.', fullSurfaceOnly: true },
+    refuse_lowering: REFUSE_LOWERING_PARAM,
     wait_ms: WRITE_WAIT_PARAM, reason: REASON_PARAM,
     // v0.39.3.0 provenance write-through (WARN-8 + A1 + CV6). Optional fields
     // for trusted local callers (capture CLI, autopilot, dream cycle). Remote
@@ -390,7 +386,8 @@ const put_page: Operation = {
     }
     if (ctx.remote !== false && typeof p.slug === 'string') await assertLargePageAdmission(ctx.engine, p.slug, sourceId, p);
     (await import('../persistence/page-visibility.ts')).assertSubmittedReaders(ctx.remote, p.slug, p.content);
-    return submitPageMutation(ctx, { operation: 'put_page', params: p, unsourcedForkGuard: true }).then(async result => (await noteSuppressedSourceFlip(ctx, sourceId, p), result)).then(funnelPassThrough('save')).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error)).then(result => withIgnoredPrivacyLabelNotice(ctx, sourceId, p, result)).then(result => withImplicitPlacement(ctx, sourceId, p, result));
+    const { copyWriteAdvisoryMarkers } = await import('../persistence/page-advisories.ts');
+    return submitPageMutation(ctx, { operation: 'put_page', params: p, unsourcedForkGuard: true, includeDanglingLinks: true }).then(async result => (await noteSuppressedSourceFlip(ctx, sourceId, p), result)).then(funnelPassThrough('save')).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error)).then(async result => copyWriteAdvisoryMarkers(ctx, result, await withImplicitPlacement(ctx, sourceId, p, await withIgnoredPrivacyLabelNotice(ctx, sourceId, p, result))));
   },
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },
 };
@@ -493,7 +490,7 @@ const restore_page: Operation = {
       }
       return { dry_run: true, action: 'restore_page', slug: p.slug };
     }
-    return submitPageMutation(ctx, { operation: 'restore_page', params: p });
+    return submitPageMutation(ctx, { operation: 'restore_page', params: p, includeDanglingLinks: true });
   },
   cliHints: { name: 'restore', positional: ['slug'] },
 };
@@ -742,7 +739,7 @@ const capture: Operation = {
       }
       return { dry_run: true, action: 'capture', slug: p.slug };
     }
-    return submitPageMutation(ctx, { operation: 'capture', params: p });
+    return submitPageMutation(ctx, { operation: 'capture', params: p, includeDanglingLinks: true });
   },
 };
 

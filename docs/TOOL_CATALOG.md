@@ -4,16 +4,16 @@
 <!-- Regenerate: bun run scripts/generate-tool-catalog.ts -->
 <!-- Freshness-guarded by scripts/check-tool-catalog-fresh.sh (bun run verify). -->
 
-Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **Starter** marks membership in the ~49-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
+Every non-localOnly operation on the MCP surface: 199 tools across 32 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
 
 ## action-ledger
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `get_action` | Read one logged action by action_id or by the request_id you sent. | read | yes |  |
+| `get_action` | Read one logged action by action_id or by the request_id you sent. | read |  |  |
 | `ledger` | Totals of the outside actions you can read for a window: minutes saved (confirmed by the user vs estimated), spent and saved per currency split by evidenced, user_confirmed and estimated, by verb and by counterparty, plus live budget holds. | read |  |  |
 | `ledger_entries` | List the outside actions you can read in a window, newest first: verb, status, amounts, minutes saved, claim basis and approval per action. | read |  |  |
-| `log_action` | Record an outside action (send, spend, cancel...). | write | yes |  |
+| `log_action` | Record an outside action (send, spend, cancel...). | write |  |  |
 
 ## admin
 
@@ -42,7 +42,7 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `agent_policy` | The user's agent policy rules that apply to you, as rows, with its state, revision and enforcement mode; call policy_check for one action. | read |  |  |
-| `policy_check` | Before an outside action for the user (send, spend, delete, sign up, call, publish), ask if their agent policy allows it: allow, ask, deny or none. | read | yes |  |
+| `policy_check` | Before an outside action for the user (send, spend, delete, sign up, call, publish), ask if their agent policy allows it: allow, ask, deny or none. | read |  |  |
 | `policy_reserve` | Before a spend, check the agent policy with its day, week and month budgets and hold the amount for 24 hours, in one step, so two agents cannot both use the last of a budget. | write |  |  |
 | `policy_snapshot` | The served-policy snapshot a harness policy hook reads (served.json): the rules, enforcement mode and tool map that apply to you, for a client with no local brain. | read |  |  |
 
@@ -56,17 +56,6 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 | `chronicle_since` | Life Chronicle: events + timeline entries on or after a date, optionally filtered by event kind. | read |  |  |
 | `volunteer_chronicle` | Life Chronicle agent-orientation: the recent timeline (last N days) + the current validity-resolved ontology for the named entities, in one zero-LLM payload, so an agent orients before acting. | read |  |  |
 
-## code
-
-| Tool | Description | Scope | Starter | Gate |
-|---|---|---|---|---|
-| `code_blast` | BEFORE editing any function, run code_blast with the symbol name to surface every transitive caller grouped by depth (direct → 2-hop → 3-hop). | read |  |  |
-| `code_callees` | When tracing how a function flows to its dependencies (DB calls, HTTP calls, file I/O), run code_callees from the entry point. | read |  |  |
-| `code_callers` | BEFORE editing any function, run code_callers with the symbol name to find every caller (the people who'd be affected by your change). | read |  |  |
-| `code_def` | Where is this symbol defined? | read |  |  |
-| `code_flow` | When tracing how a request flows through the codebase from entry point to side effect (DB write, HTTP call, file I/O), run code_flow from the entry point. | read |  |  |
-| `code_refs` | Find every reference to a symbol across the codebase (every file, every line). | read |  |  |
-
 ## correct
 
 | Tool | Description | Scope | Starter | Gate |
@@ -78,7 +67,7 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `capabilities` | Which gbrain ops this installation serves and this connection can call now, listed or not, with the fix for each one that is not callable. | read |  |  |
-| `request_tools` | Tools: {} lists catalog; {tools} gets schemas; {surface} widens. | read | yes |  |
+| `request_tools` | Tools: {} lists catalog; {tools} schemas; {pack} opt-in pack; {surface} widens. | read | yes |  |
 
 ## entities
 
@@ -98,9 +87,9 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `at_risk` | What needs the user this week at home and on their teams (bills, renewals, deadlines, invoices), overdue or at risk first, each with a reason and a proposed action. | read | yes |  |
+| `at_risk` | What needs the user this week at home and on their teams (bills, renewals, deadlines, invoices), overdue or at risk first, each with a reason and a proposed action. | read |  |  |
 | `household_add` | Add one household or team record (supply, birthday, bill, deadline, appointment, return, credit or renewal). | write |  |  |
-| `household_due` | Household items overdue, at risk or coming up (bills, supplies, birthdays, school dates, returns, credits), ranked, each with a reason, its slug and a proposed action. | read | yes |  |
+| `household_due` | Household items overdue, at risk or coming up (bills, supplies, birthdays, school dates, returns, credits), ranked, each with a reason, its slug and a proposed action. | read |  |  |
 | `household_mark` | Record what happened to a household record: done, bought, paid, booked, submitted, returned, used, gift_ideas, gift_bought, given, skip, pause, resume or archive. | write |  |  |
 
 ## identity
@@ -240,7 +229,7 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 | `capture` | Quick note ("just remember this"): slugged under inbox/ by date + hash (idempotent). | write | yes |  |
 | `commit_page_upload` | Write an upload's page once every part is sent; returns put_page's receipt. | write |  |  |
 | `delete_page` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). | write |  |  |
-| `edit_page` | Change part of a page: prefer this over put_page for small changes. | write | yes |  |
+| `edit_page` | Partial edit: prefer this over put_page for small changes. | write | yes |  |
 | `fetch` | Fetch the full text of one search result by its opaque, source-qualified `id` (OpenAI deep-research contract: the search/fetch pair). | read |  |  |
 | `find_pages` | Find pages by name or path (what ls/find would answer), sorted by slug. | read |  |  |
 | `get_chunks` | Return a page's indexed content chunks (the units search ranks), in chunk_index order, 50 at a time by default. | read |  |  |
@@ -315,17 +304,17 @@ Every non-localOnly operation on the MCP surface: 205 tools across 33 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `delete_skill` | CAS-delete a canonical shared skill and revoke future managed activation. | write + skill_editor | yes |  |
-| `get_skill` | Fetch a skill's prose and follow it: when it says search or store, call the same-named MCP tool here. | read | yes | `mcp.publish_skills` |
-| `get_skill_asset` | Read an approved file from an exact skill revision (data, never executed). | read | yes | `mcp.publish_skills` |
+| `delete_skill` | CAS-delete a canonical shared skill and revoke future managed activation. | write + skill_editor |  |  |
+| `get_skill` | Fetch a skill's prose and follow it: when it says search or store, call the same-named MCP tool here. | read |  | `mcp.publish_skills` |
+| `get_skill_asset` | Read an approved file from an exact skill revision (data, never executed). | read |  | `mcp.publish_skills` |
 | `get_skill_policy` | Read the owner publication policy and CAS epoch, including when sharing is disabled. | admin + skill_publisher |  |  |
-| `join_brain` | Enroll this authenticated principal to follow approved shared skills. | read + skills_member_self | yes |  |
-| `leave_brain` | Stop only this principal’s enrollment. | read + skills_member_self | yes |  |
-| `list_brain_skillpack` | Skillpacks this brain ships: skills and a scaffold spec to offer the user. | read | yes | `mcp.publish_skills` |
-| `list_skills` | Skills: prose instruction sets (NOT executable code) for tasks with this server's tools, with triggers, usable_tools and unavailable_tools. | read | yes | `mcp.publish_skills` |
-| `put_skill` | Publish a complete file-canonical skill revision with CAS and a durable receipt. | write + skill_editor | yes |  |
+| `join_brain` | Enroll this authenticated principal to follow approved shared skills. | read + skills_member_self |  |  |
+| `leave_brain` | Stop only this principal’s enrollment. | read + skills_member_self |  |  |
+| `list_brain_skillpack` | Skillpacks this brain ships: skills and a scaffold spec to offer the user. | read |  | `mcp.publish_skills` |
+| `list_skills` | Skills: prose instruction sets (NOT executable code) for tasks with this server's tools, with triggers, usable_tools and unavailable_tools. | read |  | `mcp.publish_skills` |
+| `put_skill` | Publish a complete file-canonical skill revision with CAS and a durable receipt. | write + skill_editor |  |  |
 | `set_skill_policy` | Explicitly approve a versioned shared-skill disclosure and follow policy. | admin + skill_publisher |  |  |
-| `sync_brain_skills` | Get a complete authorized shared-skills view and optionally record an own issued-batch delivery acknowledgment. | read + skills_member_self | yes |  |
+| `sync_brain_skills` | Get a complete authorized shared-skills view and optionally record an own issued-batch delivery acknowledgment. | read + skills_member_self |  |  |
 
 ## sources
 

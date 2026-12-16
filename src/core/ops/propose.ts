@@ -10,6 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { OperationError, opError, type Operation, type OperationContext } from './contract.ts';
+import { rejectDryRun } from './op-fix.ts';
 import { PROPOSE_SIGNALS } from '../onboard/propose-signals.ts';
 import { StructuredAgentError } from '../errors.ts';
 import { GBrainError } from '../types.ts';
@@ -94,10 +95,11 @@ const propose_decide: Operation = {
     offer: { type: 'string', description: 'The job\'s offer id from propose_jobs. On accept, a job that changed since (new mail, a closed loop, a passed meeting) is refused with propose_list_changed and nothing is recorded.' },
   },
   scope: 'write',
-  annotations: { destructiveHint: true, idempotentHint: true },
+  annotations: { destructiveHint: false, idempotentHint: true },
   cliHints: { name: 'propose-decide', hidden: true },
   handler: async (ctx, p) => {
     await requireOwner(ctx, 'answer');
+    rejectDryRun(ctx, p, 'propose_decide', 'Use propose_jobs to check the current proposals before recording an answer.');
     const { isProposeSignal } = await import('../onboard/propose.ts');
     const days = p.days;
     const offer = p.offer;

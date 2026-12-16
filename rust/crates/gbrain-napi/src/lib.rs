@@ -9,13 +9,36 @@
 //! covers them); `binding` is the thin layer that turns them into JavaScript values.
 
 // The napi macros register exports at load time, so under `cargo test` they look unused.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the napi macros register exports at load time, so cargo test sees no caller"
+    )
+)]
 mod binding;
+#[cfg(test)]
+mod boundary_props;
 pub mod error;
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the napi macros register exports at load time, so cargo test sees no caller"
+    )
+)]
 mod families;
 pub mod pool;
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(test)]
+mod statement_panic_tests;
+mod store_bind;
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "the napi macros register exports at load time, so cargo test sees no caller"
+    )
+)]
 mod store_binding;
 
 /// A digest of the `rust/` sources the addon was built from. `build.rs` documents how it is
@@ -24,6 +47,12 @@ pub const ENGINE_BUILD: &str = env!("GBRAIN_ENGINE_BUILD");
 
 /// Bumped when the binding surface changes. Reported as `engineAbi`.
 pub const ENGINE_ABI: u32 = 1;
+
+/// What the addon does on a transaction a panic left rollback-only. Reported as
+/// `abortedTransactionRevision`; the loader refuses an addon below the revision its source needs
+/// (`RUST_ABORTED_TRANSACTION_REVISION` in src/core/rust-engine/addon-manifest.ts). 1: every member the binding runs,
+/// the write trust reads and writes and `checkTransaction` included, refuses with the aborted error.
+pub const ABORTED_TRANSACTION_REVISION: u32 = 1;
 
 /// Version of the relation catalog the addon was built with. 0 until a catalog exists.
 pub const CATALOG_VERSION: u32 = 0;

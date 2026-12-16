@@ -36,7 +36,11 @@ export function rustMemberCapability(method: string): string | null {
 
 /** The capability the Rust engine refuses `method` with, or null when it serves it (the store, or the lifecycle). */
 export function rustRefusal(method: string): string | null {
-  return Object.hasOwn(STORE_MEMBERS, method) ? null : rustMemberCapability(method);
+  const capability = rustMemberCapability(method);
+  // A store member can still be a named raw-SQL stop while it supplies that
+  // refusal envelope instead of a catalog equivalent.
+  if (capability === 'raw_sql') return capability;
+  return Object.hasOwn(STORE_MEMBERS, method) ? null : capability;
 }
 
 let addon: RustAddon | undefined;
@@ -87,6 +91,14 @@ export async function createRustSource(engine: unknown, id: string, config: Reco
 /** Fixture: archive a source on the Rust brain (BrainEngine has no typed "archive source"). */
 export async function archiveRustSource(engine: unknown, id: string): Promise<void> {
   await (engine as RustEngine).openStore('archiveSource').brain.setSourceArchived(id, true);
+}
+
+/**
+ * Fixture: record a page's file origin on the Rust brain. The Rust engine's `refreshPageOrigin` member is not served yet
+ * (it refuses with the pages capability), so the fixture reaches the store's own write, as `createRustSource` does.
+ */
+export async function refreshRustPageOrigin(engine: unknown, slug: string, refresh: { sourceId: string; sourcePath: string; sourceUri?: string | null }): Promise<void> {
+  await (engine as RustEngine).openStore('refreshPageOrigin').brain.refreshPageOrigin(slug, refresh);
 }
 
 export interface DivergenceRow { file: string; name: string; normalizer: string; reason: string }

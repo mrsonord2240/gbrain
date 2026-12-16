@@ -4,7 +4,8 @@
  * reaches the store through it (rust-engine/store-members/).
  */
 import { LATEST_SCHEMA_VERSION } from '../schema-migrations/latest.generated.ts';
-import { mapStoreError } from './store-errors.ts';
+import { markStoreSeeded } from './store-members/private-provenance.ts';
+import { mapStoreError, storeErrorCode } from './store-errors.ts';
 import type { RestoreCensus, RestoreQuarantinePlan, RestoreQuarantineReport } from './restore-types.ts';
 
 /** Worker threads the store's pool runs its calls on. One write runs at a time; reads overlap. */
@@ -32,6 +33,8 @@ export interface RustStore {
    * Every value is the column's text form (`::text`, UTC) or null. Not a BrainEngine member.
    */
   importRelation(seedId: string, relation: string, rows: SeedRow[], digests?: SeedDigest[]): Promise<SeedImportResult>;
+  /** Binds a seed to its validated source fingerprint semantics before import. */
+  configureSeedFingerprintContext(seedId: string, context: 'native-v1' | 'en-us-v1'): Promise<void>;
   /**
    * Records that the primary's owner-only held flag (a catalog comment no row shows) was set when the seed read it, so
    * this store holds too (rust/docs/store/seed.md). Resolves true when the record was written. Rejects `invalid_state`
@@ -270,7 +273,7 @@ export interface OpenRustStoreOptions {
   /**
    * Leave a store that holds a seed record at the format number it has. The shadow seed passes it when it opens a
    * store it may resume: it checks the build and the schema before it writes a row, and its first write moves the
-   * store to the seeded-store number (rust/docs/store/format.md, format 19).
+   * store to the seeded-store number (rust/docs/store/format.md, format 28).
    */
   keepSeedFormat?: boolean;
 }
@@ -294,26 +297,30 @@ export async function openRustStore(addon: object, databasePath: string, options
       throw mapStoreError(error, { member });
     }
   };
-  return {
+  const handle: RustStore = {
     brain,
     // An addon built before the held record cannot keep it or the global marks: it refuses by name, whether or not this
     // primary is held, rather than seed a store that a later hold or global mark would leave reading open.
-    importRelation: (seedId, relation, rows, digests) => call('importRelation', () => {
+    importRelation: (seedId, relation, rows, digests) => (markStoreSeeded(brain), call('importRelation', async () => {
       if (typeof brain.seedOwnerOnlyHeld !== 'function') throw new Error(NO_HELD_RECORD);
       return brain.importRelation(seedId, relation, rows, digests ?? null);
-    }),
-    holdOwnerOnly: seedId => call('seedOwnerOnlyHeld', () => {
+    })),
+    configureSeedFingerprintContext: (seedId, context) => (markStoreSeeded(brain), call('configureSeedFingerprintContext', async () => {
+      if (typeof brain.configureSeedFingerprintContext !== 'function') throw new Error('this Rust engine addon cannot validate seed fingerprint semantics');
+      return brain.configureSeedFingerprintContext(seedId, context);
+    })),
+    holdOwnerOnly: seedId => (markStoreSeeded(brain), call('seedOwnerOnlyHeld', async () => {
       if (typeof brain.seedOwnerOnlyHeld !== 'function') throw new Error(NO_HELD_RECORD);
       return brain.seedOwnerOnlyHeld(seedId);
-    }),
+    })),
     storedSeedId: () => call('storedSeedId', () => {
       if (typeof brain.storedSeedId !== 'function') throw new Error(NO_STORED_SEED_ID);
       return brain.storedSeedId();
     }),
     replaceRelationRows: (seedId, relation, generation, keys, rows, digests) =>
-      call('replaceRelationRows', () => brain.replaceRelationRows(seedId, relation, generation, keys, rows, digests)),
+      (markStoreSeeded(brain), call('replaceRelationRows', () => brain.replaceRelationRows(seedId, relation, generation, keys, rows, digests))),
     replaceInterval: (seedId, relation, generation, lo, hi, rows, digests) =>
-      call('replaceInterval', () => brain.replaceInterval(seedId, relation, generation, lo, hi, rows, digests)),
+      (markStoreSeeded(brain), call('replaceInterval', () => brain.replaceInterval(seedId, relation, generation, lo, hi, rows, digests))),
     relationDigest: (seedId, relation, lo, hi) => call('relationDigest', () => brain.relationDigest(seedId, relation, lo, hi)),
     relationEntries: (seedId, relation, lo, hi, limit) => call('relationEntries', () => brain.relationEntries(seedId, relation, lo, hi, limit)),
     allocatorCheck: (seedId, primaryMax) => call('allocatorCheck', () => brain.allocatorCheck(seedId, primaryMax)),
@@ -330,6 +337,7 @@ export async function openRustStore(addon: object, databasePath: string, options
       try { await brain.close(); } finally { await pool.shutdown(STORE_SHUTDOWN_WAIT_MS).catch(() => undefined); }
     },
   };
+  return handle;
 }
 
 /**
@@ -340,25 +348,62 @@ export async function openRustStore(addon: object, databasePath: string, options
  * closed cleanly rejects `rust_store_unreadable`.
  */
 /**
- * Which seed owns the brain directory `dir`, read through a read-only open that writes nothing (`Pool.storedSeedIdAt`): `read` is
- * false, with no seed id, when that open cannot run (an addon built before it, a record file a crash left open, a store another
- * handle holds, or any other failure), so the caller asks through its own open instead. Never throws.
+ * Which seed owns the brain directory `dir`, read through a read-only open that writes no record (`Pool.storedSeedIdAt`; a record
+ * file a crash left open gets redb's own recovery first, which rewrites pages but no record). `read` is false, with no seed id,
+ * when that open cannot give an answer, so the caller asks through its own open instead. Then `transient` says the ask ran
+ * and failed for a reason that may pass (`store_locked`, another handle holds the store; `store_io`, a short I/O error); it is
+ * false for an addon built before `storedSeedIdAt` and for an answer about the store itself (a damaged store, an unknown
+ * format), which stays the caller's refusal. `locked` says the failure was another handle holding the store. Never throws.
  */
-export async function storedSeedIdAt(addon: object, dir: string): Promise<{ read: true; seedId: string | null } | { read: false }> {
+export type StoredSeedProbe = { read: true; seedId: string | null } | { read: false; locked: boolean; transient: boolean };
+export async function storedSeedIdAt(addon: object, dir: string): Promise<StoredSeedProbe> {
   const { Pool } = addon as { Pool?: new (threads: number) => StorePool & { storedSeedIdAt?: (dir: string) => Promise<unknown> } };
-  if (typeof Pool !== 'function') return { read: false };
+  if (typeof Pool !== 'function') return { read: false, locked: false, transient: false };
   let pool: (StorePool & { storedSeedIdAt?: (dir: string) => Promise<unknown> }) | null = null;
   try {
     pool = new Pool(1);
-    if (typeof pool.storedSeedIdAt !== 'function') return { read: false };
+    if (typeof pool.storedSeedIdAt !== 'function') return { read: false, locked: false, transient: false };
     const held = await pool.storedSeedIdAt(dir);
     if (held === null || typeof held === 'string') return { read: true, seedId: held };
-    return { read: false };
-  } catch { // silent-read-ok: a read-only open that cannot run hands the question to the caller's own open, which reports its error
-    return { read: false };
+    return { read: false, locked: false, transient: false };
+  } catch (error) { // silent-read-ok: a read-only open that cannot run hands the question to the caller's own open, which reports its error
+    const code = storeErrorCode(error);
+    return { read: false, locked: code === 'store_locked', transient: code === 'store_locked' || code === 'store_io' };
   } finally {
     await pool?.shutdown(STORE_SHUTDOWN_WAIT_MS).then(() => undefined, () => undefined);
   }
+}
+
+/**
+ * The retire-only exclusive open of the brain directory `dir` (`Pool.holdToRetire`): no format upgrade, no seed or
+ * fingerprint-context check and no read or write, so a reseed or restart can move or delete a store every normal open refuses
+ * (`shadow_reseed_required`) while it holds the store's own lock. A record file a crash left open gets redb's recovery first,
+ * which rewrites its housekeeping pages. `seedId` is the seed the store records, or null. Rejects as the open does
+ * (`rust_store_locked` while another handle holds it, `rust_store_unreadable`); `close` releases the lock.
+ */
+export interface RetireHold { seedId: string | null; close(): Promise<void> }
+export async function holdStoreToRetire(addon: object, dir: string): Promise<RetireHold> {
+  type HoldPool = StorePool & { holdToRetire?: (dir: string) => Promise<unknown>; releaseRetireHold?: (id: string) => Promise<unknown> };
+  const { Pool } = addon as { Pool: new (threads: number) => HoldPool };
+  const pool = new Pool(1);
+  const shutdown = (): Promise<void> => pool.shutdown(STORE_SHUTDOWN_WAIT_MS).then(() => undefined, () => undefined);
+  let held: { holdId: string; seedId: string | null };
+  try {
+    if (typeof pool.holdToRetire !== 'function' || typeof pool.releaseRetireHold !== 'function') throw new Error('this addon has no holdToRetire');
+    held = await pool.holdToRetire(dir) as { holdId: string; seedId: string | null };
+  } catch (error) {
+    await shutdown();
+    throw mapStoreError(error, { member: 'holdToRetire' });
+  }
+  let released = false;
+  return {
+    seedId: typeof held.seedId === 'string' ? held.seedId : null,
+    async close() {
+      if (released) return;
+      released = true;
+      try { await pool.releaseRetireHold!(held.holdId); } finally { await shutdown(); }
+    },
+  };
 }
 
 export async function verifyStoreDir(addon: object, dir: string, expected?: StoreSnapshotManifest): Promise<StoreVerifyReport> {

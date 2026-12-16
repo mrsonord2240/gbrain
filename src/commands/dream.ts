@@ -587,9 +587,16 @@ function printHuman(report: CycleReport, databaseConnected = true) {
         }
       }
     }
-    console.log(
-      `Brain is healthy. ${report.phases.length} phase(s) checked in ${(report.duration_ms / 1000).toFixed(1)}s.`,
-    );
+    if (!databaseConnected) {
+      const skipped = report.phases.filter(p => p.status === 'skipped').length;
+      console.log(
+        `Filesystem phases only: database not connected. ${report.phases.length} phase(s) checked (${skipped} skipped) in ${(report.duration_ms / 1000).toFixed(1)}s.`,
+      );
+    } else {
+      console.log(
+        `Brain is healthy. ${report.phases.length} phase(s) checked in ${(report.duration_ms / 1000).toFixed(1)}s.`,
+      );
+    }
     if (skipLines.length > 0) {
       console.log('Skipped:');
       for (const line of skipLines) console.log(line);
@@ -998,6 +1005,11 @@ export async function runDream(
       'Fix the brain connection (`gbrain doctor --json` names the cause), then run the phase again.'), opts.json);
   }
 
+  if (run.databaseUnreachable) {
+    report.status = 'failed';
+    report.reason = 'database_unreachable';
+  }
+
   // Exit non-zero when the cycle failed overall or any phase failed (agent-first
   // operator wave E4): a 'partial' cycle whose phase reports 'fail' — thrown and
   // contained, or caught inside the runner — is never success. Warn-only
@@ -1016,17 +1028,20 @@ export async function runDream(
   else {
     // D2: under the --json guard a failed cycle is one envelope leading with the CycleReport keys.
     writeCliError(opError('cycle_failed', `The dream cycle ${report.status === 'failed' ? 'failed' : 'had failing phases'}${failedPhases.length ? ` (${failedPhases.join(', ')})` : ''}.`,
-      askPhase ? `The ${askPhase.phase} phase needs the user: ${askPhase.summary} Follow phases[].fix before rerunning.`
-        : `Read phases[].error for the cause, fix it, then rerun the phase: gbrain dream --phase ${failedPhases[0] ?? '<phase>'}`),
+      run.databaseUnreachable
+        ? 'Fix the database connection (`gbrain doctor --json` names the cause), then rerun `gbrain dream`.'
+        : askPhase ? `The ${askPhase.phase} phase needs the user: ${askPhase.summary} Follow phases[].fix before rerunning.`
+          : `Read phases[].error for the cause, fix it, then rerun the phase: gbrain dream --phase ${failedPhases[0] ?? '<phase>'}`),
     'dream', { json: true, stderr: false, legacy: { ...report }, ...(askPhase ? { extra: { fix: askPhase.fix } } : {}) });
   }
-  if (run.databaseUnreachable && !opts.json) {
-    console.error('Dream failed: database unreachable; DB-dependent phases did not run.');
-  }
-  if (failed && !opts.json && failedPhases.length > 0) {
-    console.error(askPhase
-      ? `Dream failed: the ${askPhase.phase} phase needs the user before it can run: ${askPhase.fix?.user_message ?? askPhase.summary}`
-      : `Dream failed: ${failedPhases.length} phase(s) failed (${failedPhases.join(', ')}); see the phase errors above. After fixing the cause, re-run one with: gbrain dream --phase ${failedPhases[0]}`);
+  if (failed && !opts.json) {
+    if (run.databaseUnreachable) {
+      console.error('Dream failed: database unreachable; DB-dependent phases did not run. Run `gbrain doctor --json` for the cause.');
+    } else if (failedPhases.length > 0) {
+      console.error(askPhase
+        ? `Dream failed: the ${askPhase.phase} phase needs the user before it can run: ${askPhase.fix?.user_message ?? askPhase.summary}`
+        : `Dream failed: ${failedPhases.length} phase(s) failed (${failedPhases.join(', ')}); see the phase errors above. After fixing the cause, re-run one with: gbrain dream --phase ${failedPhases[0]}`);
+    }
   }
   if (failed) process.exit(1);
 

@@ -148,6 +148,33 @@ fn the_name_read_answers_each_asked_token_once_by_id_a_revoked_one_included() {
 
 const MINUTE_US: i64 = 60_000_000;
 
+/// `gbrain auth list` prints where a key with the read-shared switch on writes and what it reads, from these columns.
+#[test]
+fn the_list_carries_the_grant_columns_auth_list_prints() {
+    let b = brain("tokens-list-grant");
+    let id = insert(&b, token("shared", "hash-shared", json!({ "source_grant": "federated", "source_id": "default", "federated_read": ["default", "wiki"] }))).unwrap();
+    b.set_access_token_read_shared_revision(&id, Some(1))
+        .unwrap();
+    let rows = b.list_access_tokens().unwrap();
+    let row = &rows.as_array().unwrap()[0];
+    assert_eq!(
+        (
+            &row["source_grant"],
+            &row["source_id"],
+            &row["federated_read"],
+            &row["grant_revision"],
+            &row["read_shared_revision"]
+        ),
+        (
+            &json!("federated"),
+            &json!("default"),
+            &json!(["default", "wiki"]),
+            &json!(1),
+            &json!(1)
+        )
+    );
+}
+
 #[test]
 fn the_list_is_newest_first_with_the_columns_not_kept_at_their_defaults_and_no_hash() {
     let b = brain("tokens-list");
@@ -437,11 +464,13 @@ fn a_legacy_token_converts_once_with_one_more_revision_and_a_bad_kind_leaves_it(
     assert_eq!(converted["takes_holders"], json!(["world"]));
     assert_eq!(converted["grant_revision"], json!(before + 1));
     assert!(converted["last_used_at"].is_string());
-    assert!(converted.get("token_hash").is_none());
-    let row = b
+    assert_eq!(converted["token_hash"], json!("hash-l"));
+    let mut row = b
         .read_active_access_token_by_hash("hash-l")
         .unwrap()
         .unwrap();
+    assert!(row.get("token_hash").is_none());
+    row["token_hash"] = json!("hash-l");
     assert_eq!(row, converted);
     assert_eq!(
         b.convert_legacy_access_token_grant(&id, &columns("default"))

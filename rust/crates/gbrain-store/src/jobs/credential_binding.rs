@@ -17,9 +17,11 @@
 use super::access_tokens::{TokenRecord, all_tokens, any_token, token_key};
 use super::oauth_clients::{all_clients, any_client, load_client, put_client};
 use super::*;
-use crate::access_members::any_member;
+use crate::access_members::{all_group_members, any_member, read_member};
+use crate::config::read_config;
 use crate::env::transaction_clock;
 use crate::error::INVALID_STATE;
+use crate::facts::privacy::EDGE_SPACE;
 
 /// Which credential a binding names: an access token (by id text) or an OAuth client (by client_id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -52,6 +54,11 @@ pub struct CredentialLookup {
 
 fn load_token(read: &dyn KvRead, id: &str) -> Result<Option<TokenRecord>> {
     get_json(read, &token_key(id))
+}
+
+/// `edgeTrimSql('value')`: the config value with the JavaScript `trim` whitespace stripped at both edges.
+fn edge_trim(text: &str) -> &str {
+    text.trim_matches(EDGE_SPACE)
 }
 
 /// `now()` of the write transaction.
@@ -191,6 +198,118 @@ impl Store {
         }
     }
 
+    /// `readLiveMember(via, key)`: `{ id, groups }` of the live (enabled, not removed) member `key` names through
+    /// `via` (`member` the id itself; `stdio_config` the edge-trimmed config value of `key`; `legacy_token` the
+    /// member of the token whose id text is exactly `key`, not revoked; `oauth_client` the member of the client
+    /// with this client id, not deleted), its group ids in byte order (`COLLATE "C"`); None when `via` names no
+    /// member (absent, disabled, removed, unbound, revoked, deleted or unset), as the SQL join over
+    /// `access_members` reads no row. Mirrors `liveMemberStatement`
+    /// (`src/core/engine-sql/access-control.ts`), whose config read trims the value (`edgeTrimSql`).
+    pub fn read_live_member(&self, via: &str, key: &str) -> Result<Option<Value>> {
+        let read = self.read()?;
+        let member_id: Option<String> = match via {
+            "member" => Some(key.to_owned()),
+            "stdio_config" => read_config(&*read, key)?.map(|v| edge_trim(&v).to_owned()),
+            "legacy_token" => load_token(&*read, key)?
+                .filter(|t| t.revoked_at.is_none())
+                .and_then(|t| t.member_id),
+            "oauth_client" => load_client(&*read, key)?
+                .filter(|c| c.deleted_at.is_none())
+                .and_then(|c| c.member_id),
+            other => {
+                return Err(StoreError::invalid(format!(
+                    "readLiveMember: \"{other}\" is not member, stdio_config, legacy_token or oauth_client"
+                )));
+            }
+        };
+        let Some(id) = member_id else {
+            return Ok(None);
+        };
+        let Some(member) = read_member(&*read, &id)? else {
+            return Ok(None);
+        };
+        if member.disabled_at_us.is_some() || member.tombstoned_at_us.is_some() {
+            return Ok(None);
+        }
+        let mut groups: Vec<String> = all_group_members(&*read)?
+            .into_iter()
+            .filter(|(_, member_id)| member_id == &id)
+            .map(|(group, _)| group)
+            .collect();
+        groups.sort();
+        Ok(Some(json!({ "id": id, "groups": groups })))
+    }
+
+    /// `readMayActFor(via, key)`: the stored `may_act_for` of the token (`legacy_token`, its id text exactly `key`)
+    /// or client (`oauth_client`, this client id) that is live, null when the row is revoked, deleted or absent or
+    /// holds no list; the stdio config text as stored (null when the key is unset), which the caller parses
+    /// (`mayActForOf` reads it untrimmed). Mirrors `MAY_ACT_FOR_SQL`
+    /// (`src/core/engine-sql/access-control.ts`).
+    pub fn read_may_act_for(&self, via: &str, key: &str) -> Result<Value> {
+        let read = self.read()?;
+        match via {
+            "stdio_config" => Ok(read_config(&*read, key)?.map_or(Value::Null, Value::String)),
+            "legacy_token" => Ok(load_token(&*read, key)?
+                .filter(|t| t.revoked_at.is_none())
+                .and_then(|t| t.may_act_for)
+                .map_or(Value::Null, |list| json!(list))),
+            "oauth_client" => Ok(load_client(&*read, key)?
+                .filter(|c| c.deleted_at.is_none())
+                .and_then(|c| c.may_act_for)
+                .map_or(Value::Null, |list| json!(list))),
+            other => Err(StoreError::invalid(format!(
+                "readMayActFor: \"{other}\" is not stdio_config, legacy_token or oauth_client"
+            ))),
+        }
+    }
+
+    /// `listCredentialMemberBindings(names)` (the brain-audience heuristic): `[{ name, member_id }]` for every token not
+    /// revoked whose name is one of `names`, then every client not deleted whose client id is one of them. Tokens come
+    /// in key order, then clients in key order (the SQL `UNION ALL` has no set order). An empty list reads nothing.
+    pub fn list_credential_member_bindings(&self, names: &[String]) -> Result<Value> {
+        if names.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let wanted: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let read = self.read()?;
+        let mut out = Vec::new();
+        for t in all_tokens(&*read)? {
+            if t.revoked_at.is_none() && wanted.contains(t.name.as_str()) {
+                out.push(json!({ "name": t.name, "member_id": t.member_id }));
+            }
+        }
+        for c in all_clients(&*read)? {
+            if c.deleted_at.is_none() && wanted.contains(c.client_id.as_str()) {
+                out.push(json!({ "name": c.client_id, "member_id": c.member_id }));
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// `readAccessTokenAttest(id)` and `readOauthClientAttest(clientId)`: `{ attest_actor, attest_ops, attest_sources,
+    /// attest_read, member_id }` of the token whose id text is exactly `id` with its `revoked_at`, or of the client with
+    /// this client id with `client_id`, `deleted_at`, `grant_types` and `confidential` (a secret hash is stored); a
+    /// revoked token and a deleted client are read too. None when no row has the id.
+    pub fn read_credential_attest(&self, kind: CredentialKind, id: &str) -> Result<Option<Value>> {
+        let read = self.read()?;
+        Ok(match kind {
+            CredentialKind::Token => load_token(&*read, id)?.map(|t| {
+                json!({
+                    "revoked_at": t.revoked_at.map(iso), "attest_actor": t.attest_actor, "attest_ops": t.attest_ops,
+                    "attest_sources": t.attest_sources, "attest_read": t.attest_read, "member_id": t.member_id,
+                })
+            }),
+            CredentialKind::Client => load_client(&*read, id)?.map(|c| {
+                json!({
+                    "client_id": c.client_id, "deleted_at": c.deleted_at.map(iso), "attest_actor": c.attest_actor,
+                    "attest_ops": c.attest_ops, "attest_sources": c.attest_sources, "attest_read": c.attest_read,
+                    "member_id": c.member_id, "grant_types": c.grant_types,
+                    "confidential": c.client_secret_hash.is_some(),
+                })
+            }),
+        })
+    }
+
     /// `readAccessCredentials(by)`: `[{ kind, id, name }]`. By token name: the tokens not revoked with exactly that
     /// name, oldest first (a tie by id). By member: the tokens not revoked bound to exactly that member, by name in
     /// byte order (a tie by id), then the clients not deleted bound to it, by client id in byte order.
@@ -244,6 +363,51 @@ impl Store {
                         .into_iter()
                         .map(|c| row("client", c.client_id, c.client_name)),
                 )
+                .collect(),
+        ))
+    }
+
+    /// `listOwnerCredentialRows(memberId)`: `[{ kind, id, name, row }]`, the live credentials bound to `memberId` as
+    /// guests/owner-credentials.ts read them: each token that is not revoked (its row the grant columns and `min_trust`,
+    /// as `jsonb_build_object` builds them) and each client that is not deleted (its row as `to_jsonb(c) -
+    /// 'client_secret_hash'`, its name the client name). Ordered by kind, name and id, each by byte, as `COLLATE "C"`.
+    pub fn list_owner_credential_rows(&self, member_id: &str) -> Result<Value> {
+        let read = self.read()?;
+        let mut rows: Vec<(String, String, String, Value)> = Vec::new();
+        for t in all_tokens(&*read)? {
+            if t.revoked_at.is_some() || t.member_id.as_deref() != Some(member_id) {
+                continue;
+            }
+            let row = json!({
+                "id": t.id, "scopes": t.scopes, "permissions": t.permissions, "private_pages": t.private_pages,
+                "private_facts": t.private_facts, "grant_revision": t.grant_revision,
+                "read_shared_revision": t.read_shared_revision, "source_grant": t.source_grant,
+                "source_id": t.source_id, "federated_read": t.federated_read,
+                "allowed_operations": t.allowed_operations, "takes_holders": t.takes_holders,
+                "min_trust": t.min_trust,
+            });
+            rows.push(("token".into(), t.name.clone(), t.id.clone(), row));
+        }
+        for c in all_clients(&*read)? {
+            if c.deleted_at.is_some() || c.member_id.as_deref() != Some(member_id) {
+                continue;
+            }
+            rows.push((
+                "client".into(),
+                c.client_name.clone(),
+                c.client_id.clone(),
+                c.to_grant_json(),
+            ));
+        }
+        rows.sort_by(|a, b| {
+            a.0.as_bytes()
+                .cmp(b.0.as_bytes())
+                .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+                .then_with(|| a.2.as_bytes().cmp(b.2.as_bytes()))
+        });
+        Ok(Value::Array(
+            rows.into_iter()
+                .map(|(kind, name, id, row)| json!({ "kind": kind, "id": id, "name": name, "row": row }))
                 .collect(),
         ))
     }

@@ -62,7 +62,6 @@ pub(crate) const NEXT_VERSION_ID: &str = "next_version_id";
 pub(crate) struct PageText(Option<String>);
 
 // The page_body family is the first writer and reader of a NULL column; until it lands only the tests call these.
-#[cfg_attr(not(test), allow(dead_code))]
 impl PageText {
     /// The NULL column of a segmented shell page.
     pub(crate) fn null() -> Self {
@@ -138,8 +137,8 @@ pub(crate) struct PageRecord {
     pub title: String,
     pub compiled_truth: PageText,
     pub timeline: PageText,
-    #[serde(deserialize_with = "crate::jsonb::de_map")]
-    pub frontmatter: Map<String, Value>,
+    /// Keys in jsonb order once read; Postgres's digits when f64 changed them (`jsonb_exact`).
+    pub frontmatter: crate::jsonb_exact::Exact<Map<String, Value>>,
     #[serde(default)]
     pub content_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,7 +223,7 @@ impl PageRecord {
             "title": self.title,
             "compiled_truth": self.compiled_truth,
             "timeline": self.timeline,
-            "frontmatter": crate::jsonb::order_map(self.frontmatter.clone()),
+            "frontmatter": crate::jsonb::order_map((*self.frontmatter).clone()),
             "content_hash": self.content_hash,
             "source_path": self.source_path,
             "knowledge_revision": self.knowledge_revision,
@@ -311,7 +310,7 @@ pub struct PutPageOptions {
 /// Which pages a read may see. Mirrors `PageSnapshotOptions`: `source_ids` wins when it is not
 /// empty. `exclude_private` is the page policy of `excludePrivate` (`facts/privacy.rs`
 /// `page_hidden`); `read_page_snapshot` and `resolve_slugs` read it, and a hidden page reads as
-/// missing. The other four fields are read by `read_page_snapshot` only:
+/// missing. The other five fields are read by `read_page_snapshot` only:
 /// - `resolve_alias`: a slug with no readable page follows the slug aliases of each source in
 ///   scope to their canonical page; an exact page always outranks an alias.
 /// - `require_unambiguous`: more than one readable candidate (exact or alias) is
@@ -319,6 +318,8 @@ pub struct PutPageOptions {
 /// - `require_live_source`: the page's source must exist and not be archived.
 /// - `preserve_exact_identity`: an alias of a source that has a page at the slug itself, in any
 ///   deleted state, is not followed.
+/// - `exact_slug`: the slug is read as sent, not lowercased, so a page a seed stored under a
+///   spelling with capitals is found by that spelling only, as PGLite's `WHERE slug=$1` finds it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ReadScope {
@@ -330,6 +331,23 @@ pub struct ReadScope {
     pub require_unambiguous: bool,
     pub require_live_source: bool,
     pub preserve_exact_identity: bool,
+    pub exact_slug: bool,
+}
+
+/// Options of `deletePage`: the source, and `ifUnchanged`, the revision (or content hash) the page must still hold.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DeletePageOptions {
+    pub source_id: Option<String>,
+    pub if_unchanged: Option<UnchangedGuard>,
+}
+
+/// The state a guarded delete expects: `revision` (null for none) and `contentHash`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnchangedGuard {
+    pub revision: Option<String>,
+    pub content_hash: Option<String>,
 }
 
 /// Options of `getTags`: the scope, `liveOnly` (a soft-deleted page has no tags) and the page
@@ -435,8 +453,8 @@ pub(crate) struct VersionRecord {
     #[serde(rename = "type")]
     pub page_type: String,
     pub tags: Vec<String>,
-    #[serde(deserialize_with = "crate::jsonb::de_map")]
-    pub frontmatter: Map<String, Value>,
+    /// Keys in jsonb order once read; Postgres's digits when f64 changed them (`jsonb_exact`).
+    pub frontmatter: crate::jsonb_exact::Exact<Map<String, Value>>,
     pub source_path: Option<String>,
     #[serde(default)]
     pub content_hash: Option<String>,
@@ -498,7 +516,7 @@ impl VersionRecord {
             "title": self.title,
             "type": self.page_type,
             "tags": self.tags,
-            "frontmatter": crate::jsonb::order_map(self.frontmatter.clone()),
+            "frontmatter": crate::jsonb::order_map((*self.frontmatter).clone()),
             "source_path": self.source_path,
             "content_hash": self.content_hash,
             "knowledge_revision": self.knowledge_revision,
@@ -765,7 +783,7 @@ fn stamp_page_trust(
     set: Option<(crate::trust::TrustTier, Option<Value>)>,
 ) -> Result<PageRecord> {
     use crate::trust::{
-        OriginStamp, StampRow, TrustTable, TrustTier, page_frontmatter_content, stamp,
+        OriginStamp, StampRow, TrustTable, TrustTier, page_frontmatter_content_exact, stamp,
     };
     let context = crate::write_trust::stamp_context::current()?;
     // `gbrain_stamp_revision_attribution` casts the request on every row written to `pages`.
@@ -787,8 +805,8 @@ fn stamp_page_trust(
                 || old.compiled_truth != record.compiled_truth
                 || old.timeline != record.timeline
                 || old.deleted_at_us != record.deleted_at_us
-                || page_frontmatter_content(&old.frontmatter)
-                    != page_frontmatter_content(&record.frontmatter);
+                || page_frontmatter_content_exact(&old.frontmatter)
+                    != page_frontmatter_content_exact(&record.frontmatter);
             match set {
                 None => (
                     StampRow::Update {
@@ -839,8 +857,8 @@ fn guard_guest_page(
                 || old.title != record.title
                 || old.compiled_truth != record.compiled_truth
                 || old.timeline != record.timeline
-                || crate::trust::page_frontmatter_content(&old.frontmatter)
-                    != crate::trust::page_frontmatter_content(&record.frontmatter),
+                || crate::trust::page_frontmatter_content_exact(&old.frontmatter)
+                    != crate::trust::page_frontmatter_content_exact(&record.frontmatter),
         },
     };
     let context = crate::write_trust::stamp_context::current()?;
@@ -1330,7 +1348,7 @@ pub(crate) fn put_page_in(
             title,
             compiled_truth: compiled_truth.into(),
             timeline: timeline.into(),
-            frontmatter,
+            frontmatter: frontmatter.into(),
             content_hash: Some(hash),
             chunker_version: Some(new_version),
             source_path: input.source_path.clone(),
@@ -1378,7 +1396,7 @@ pub(crate) fn put_page_in(
                 title,
                 compiled_truth: compiled_truth.into(),
                 timeline: timeline.into(),
-                frontmatter,
+                frontmatter: frontmatter.into(),
                 content_hash: Some(hash),
                 knowledge_revision,
                 text_projection_revision: projection,
@@ -1501,7 +1519,6 @@ fn claim_tags<'a>(
 /// slug, and the caller then returns the error so the transaction keeps nothing. The caller
 /// versions the page before, and records the alias after; this moves only the page.
 // aliases (updateSlug) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rename_page(
     tx: &mut dyn KvWrite,
     env: &dyn Env,
@@ -1564,16 +1581,22 @@ impl Store {
     /// page is not visible in the scope.
     pub fn read_page_snapshot(&self, slug: &str, scope: &ReadScope) -> Result<Option<Value>> {
         let read = self.read()?;
-        // The TypeScript read matches `p.slug = $1` on the spelling the caller sent (lowercased), so a page stored
-        // before slugs were composed keeps its lowercase-only decomposed key and a read by that spelling returns it,
-        // even beside a composed twin. A write stores the normal slug (lowercase, then NFC; `validate_slug`), so a
-        // read by another spelling of a composed page finds it by the normal spelling second.
-        let lower = slug.to_lowercase();
-        let normal = normal_slug(slug);
-        let mut found = snapshot_page(&*read, &lower, scope)?;
-        if found.is_none() && lower != normal {
-            found = snapshot_page(&*read, &normal, scope)?;
-        }
+        let found = if scope.exact_slug {
+            snapshot_page(&*read, slug, scope)?
+        } else {
+            // The TypeScript read matches `p.slug = $1` on the spelling the caller sent (lowercased), so a page
+            // stored before slugs were composed keeps its lowercase-only decomposed key and a read by that
+            // spelling returns it, even beside a composed twin. A write stores the normal slug (lowercase, then
+            // NFC; `validate_slug`), so a read by another spelling of a composed page finds it by the normal
+            // spelling second.
+            let lower = slug.to_lowercase();
+            let normal = normal_slug(slug);
+            let mut found = snapshot_page(&*read, &lower, scope)?;
+            if found.is_none() && lower != normal {
+                found = snapshot_page(&*read, &normal, scope)?;
+            }
+            found
+        };
         let Some(page) = found else {
             return Ok(None);
         };
@@ -1883,6 +1906,28 @@ impl Store {
         self.write(|tx| {
             let source = source_id.unwrap_or(DEFAULT_SOURCE);
             if let Some(page) = read_page(&*tx, source, slug)? {
+                remove_page(tx, &page)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `deletePage(slug, { sourceId, ifUnchanged })`: `delete_page`, but the row goes only while it still holds the
+    /// revision the caller read, as `knowledge_revision::text = $revision` does; with no revision, only a row whose
+    /// revision is null and whose content hash equals `content_hash`. A page here always has a revision, so a null
+    /// revision matches no row. A page that changed (or is gone) stays untouched.
+    pub fn delete_page_if_unchanged(
+        &self,
+        slug: &str,
+        source_id: Option<&str>,
+        revision: Option<&str>,
+        _content_hash: Option<&str>,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let source = source_id.unwrap_or(DEFAULT_SOURCE);
+            if let Some(page) = read_page(&*tx, source, slug)?
+                && revision.is_some_and(|r| page.knowledge_revision == r)
+            {
                 remove_page(tx, &page)?;
             }
             Ok(())
@@ -2403,7 +2448,7 @@ impl VersionPreimage {
         let mut out = page.clone();
         out.title = self.title.clone();
         out.page_type = self.page_type.clone();
-        out.frontmatter = self.frontmatter.clone();
+        out.frontmatter = self.frontmatter.clone().into();
         out.tags = self.tags.clone();
         out.source_path = self.source_path.clone();
         // The snapshot's writer is the stored revision's only when the read is that revision, as the
@@ -2554,7 +2599,9 @@ fn snapshot_in_with(
         title: page.title.clone(),
         page_type: page.page_type.clone(),
         tags,
-        frontmatter: page.frontmatter.clone(),
+        // `createPageVersion` inserts `JSON.stringify` of the page it read, so a new version holds
+        // the digits of the value (a double), not the page's kept Postgres digits.
+        frontmatter: (*page.frontmatter).clone().into(),
         source_path: page.source_path.clone(),
         content_hash: page.content_hash.clone(),
         knowledge_revision: page.knowledge_revision.clone(),
@@ -2628,7 +2675,6 @@ fn search_timeline_key(page_id: u64) -> Vec<u8> {
 
 /// The search timeline of page `page_id`, or `None` when no seal sent one.
 // The keyword family (`searchTitles`) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn search_timeline(read: &dyn KvRead, page_id: u64) -> Result<Option<SearchTimeline>> {
     get_json(read, &search_timeline_key(page_id))
 }
@@ -2710,12 +2756,80 @@ pub(crate) fn remove_page_own_state(tx: &mut dyn KvWrite, page: &PageRecord) -> 
     remove_page_record(tx, page)
 }
 
+/// `retiredPageSql`: `canonical` is false or no, `superseded_by` or `merged_into` names a page, or
+/// `status` contains the word alias, redirect or redirected. Lives beside `PageRecord`, its own
+/// `pages` domain, so every domain reads one retirement definition (its old home,
+/// `cli_reads::entities`, stays the CLI read's).
+pub(crate) fn is_retired(p: &PageRecord) -> bool {
+    let text = |key: &str| {
+        p.frontmatter
+            .get(key)
+            .and_then(crate::jsonb::arrow_text)
+            .unwrap_or_default()
+    };
+    let canonical = text("canonical").to_lowercase();
+    canonical == "false"
+        || canonical == "no"
+        || !text("superseded_by").trim_matches(' ').is_empty()
+        || !text("merged_into").trim_matches(' ').is_empty()
+        || has_retired_status_word(&text("status").to_lowercase())
+}
+
+/// The regex `(^|[^a-z])(alias|redirect|redirected)([^a-z]|$)` on lowercased text.
+fn has_retired_status_word(status: &str) -> bool {
+    let bytes = status.as_bytes();
+    let not_letter = |i: Option<&u8>| i.is_none_or(|b| !b.is_ascii_lowercase());
+    ["alias", "redirect", "redirected"].iter().any(|word| {
+        status.match_indices(word).any(|(at, _)| {
+            let before = if at == 0 { None } else { bytes.get(at - 1) };
+            not_letter(before) && not_letter(bytes.get(at + word.len()))
+        })
+    })
+}
+
+/// The chronicle backfill batch's page exclusions beyond liveness and retirement
+/// (`readChronicleBackfillBatch`, `chronicle_reads`): `NOT (frontmatter ? 'quarantine')`, no
+/// `needs_rederive` marker on the page, and no archived source row (`NOT EXISTS (... s.archived =
+/// true)`: a missing source row excludes nothing). Lives beside `PageRecord` in its own `pages`
+/// domain, which owns the rederive markers and the sources. `archived` caches each source's flag
+/// for the batch.
+pub(crate) fn backfill_eligible(
+    read: &dyn KvRead,
+    page: &PageRecord,
+    archived: &mut std::collections::HashMap<String, bool>,
+) -> Result<bool> {
+    if page.frontmatter.contains_key("quarantine") || page_marked(read, page.id)? {
+        return Ok(false);
+    }
+    let is_archived = match archived.get(&page.source_id) {
+        Some(state) => *state,
+        None => {
+            let state = crate::sources::read_source(read, &page.source_id)?
+                .is_some_and(|source| source.archived);
+            archived.insert(page.source_id.clone(), state);
+            state
+        }
+    };
+    Ok(!is_archived)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A version whose successor row does not parse shows no reason under `excludePrivate`: the unreadable row is
     /// never listed, and the next readable row is not taken as the successor (fail closed).
+    #[test]
+    fn status_words_need_word_boundaries() {
+        assert!(has_retired_status_word("alias"));
+        assert!(has_retired_status_word("old-redirect"));
+        assert!(has_retired_status_word("redirected to x"));
+        assert!(has_retired_status_word("an alias2"));
+        assert!(!has_retired_status_word("aliases"));
+        assert!(!has_retired_status_word("redirector"));
+        assert!(!has_retired_status_word("active"));
+    }
+
     #[test]
     fn get_versions_withholds_the_reason_before_an_unreadable_successor() {
         let store = crate::test_support::store();
@@ -3434,6 +3548,40 @@ mod tests {
             .unwrap();
         put_at(&store, "b", Some("notes/a.md"), Some("other")).unwrap();
         assert_eq!(origin_keys(&store).len(), 2);
+    }
+
+    #[test]
+    fn a_guarded_delete_removes_a_page_only_while_it_holds_the_revision_read() {
+        let store = crate::test_support::store();
+        put_at(&store, "a", None, None).unwrap();
+        let live = |slug: &str| {
+            read_page(&*store.read().unwrap(), DEFAULT_SOURCE, slug)
+                .unwrap()
+                .is_some()
+        };
+        let revision = read_page(&*store.read().unwrap(), DEFAULT_SOURCE, "a")
+            .unwrap()
+            .unwrap()
+            .knowledge_revision;
+        // A stale revision, a null revision (this store never has one) and another source leave the page.
+        store
+            .delete_page_if_unchanged("a", None, Some("stale"), None)
+            .unwrap();
+        store
+            .delete_page_if_unchanged("a", None, None, None)
+            .unwrap();
+        store
+            .delete_page_if_unchanged("a", Some("other"), Some(&revision), None)
+            .unwrap();
+        assert!(live("a"));
+        // The revision it holds removes it; a repeat, or a page that is gone, is not an error.
+        store
+            .delete_page_if_unchanged("a", None, Some(&revision), None)
+            .unwrap();
+        assert!(!live("a"));
+        store
+            .delete_page_if_unchanged("a", None, Some(&revision), None)
+            .unwrap();
     }
 
     #[test]

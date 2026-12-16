@@ -46,13 +46,15 @@ import { isFactsBackstopEligible } from './eligibility.ts';
 import type { PageType } from '../types.ts';
 import type { OperationContext } from '../ops/contract.ts';
 import type { WriteReceipt } from '../persistence/types.ts';
-import type { ManagedFactsRefusal } from '../persistence/facts-maintenance.ts';
+import type { ManagedFactsRefusal, ManagedFactsSession } from '../persistence/facts-maintenance.ts';
+import type { ExtractedFact } from './extract.ts';
 import type { GBrainConfig } from '../config.ts';
 import { isAvailable } from '../ai/gateway.ts';
 import { withAIInvocationPreflight } from '../ai/invocation-guard.ts';
 import { decideSingleFact } from './single-prepare.ts';
-import { cosineVerdict, dedupCapturedFacts, withCaptureDrops, wouldDedupSamePage } from './capture-dedup.ts';
+import { cosineVerdict, dedupCapturedFacts, isCaptureLane, withCaptureDrops, wouldDedupSamePage } from './capture-dedup.ts';
 import { warnSamePageShadow } from './same-page-shadow.ts';
+import { readDedupVetoMode, type DedupVetoMode } from './idf-veto.ts';
 import { readSupersessionThreshold } from './supersession-threshold.ts';
 import { assertAmbientCaptureAdmissible, type FactsBackstopSource } from './capture-sources.ts';
 import { appendContextNote, type InferredVia } from './subject-infer.ts';
@@ -65,6 +67,7 @@ import { applyGateDecision, derivedGateConfig, derivedGateInput, emptyGateTally,
 import { decideFactWrite } from '../write-gate-store.ts';
 import { commitExtractionPlan, planExtraction, readPageWatermark, type InputTruncated } from '../extraction-watermark.ts';
 import { offRulePage } from '../rules/admission.ts';
+import { normalizeSlug } from '../utils.ts';
 
 // The notability-filter vocabulary lives in notability-filter.ts; re-exported for existing importers.
 export { NOTABILITY_FILTERS, coerceNotabilityFilter, type FactNotabilityFilter } from './notability-filter.ts';
@@ -90,6 +93,21 @@ function annotateUnverifiedResolution(
 /** #8064: a claim from an agent session's user side is the agent's ('other'); the assistant's own stays. The speaker note rides the context (withSpeakerNote). */
 export function asAgentSpoken<F extends { attributed_to?: FactAttribution | null }>(f: F): F {
   return f.attributed_to === 'assistant' ? f : { ...f, attributed_to: 'other' };
+}
+
+/** #10848: a page body has no captured-session speaker turns, so a model-guessed 'user' is not owner-spoken; keep 'assistant'/'other' and store null instead. */
+function asDocumentSpoken<F extends { attributed_to?: FactAttribution | null }>(f: F): F {
+  return f.attributed_to === 'user' ? { ...f, attributed_to: null } : f;
+}
+
+function normalizeBackstopAttribution<F extends { attributed_to?: FactAttribution | null }>(
+  facts: F[],
+  ctx: Pick<FactsBackstopCtx, 'speaker'>,
+  pageSlug: string | undefined,
+): F[] {
+  if (ctx.speaker) return facts.map(f => asAgentSpoken(f));
+  if (pageSlug) return facts.map(f => asDocumentSpoken(f));
+  return facts;
 }
 
 export interface FactsBackstopCtx {
@@ -196,6 +214,8 @@ export type FactsBackstopResult =
       fence_refused?: number;
       /** #6333 shadow (never a drop): facts the same-page rewording rule would have treated as duplicates. */
       would_dedup_same_page?: number;
+      /** sb2-02 (GST-5459): near-duplicate cosine drops vetoed (under 'on') or observed (under 'shadow') by the dedup safety guard. */
+      dedup_vetoed?: number;
       /** #6506: candidates skipped because the exact claim was forgotten in this source and visibility. */
       withdrawn_skipped?: number;
       /** GBRA-130 A-36 (managed): entity requests refused for their own page; the other entities' facts committed. */
@@ -212,12 +232,14 @@ interface PipelineInput {
   isDreamGenerated: boolean;
   ref?: string;
   pageSlug?: string;
+  /** Frontmatter of `pageSlug` when known from the parsed page input. */
+  pageFrontmatter?: Record<string, unknown>;
   /** When the text was written or said; null/undefined = unknown. */
   observationDate?: ObservationDate | null;
 }
 
 /** One page or turn pipeline run's counts (runPipelineWithBody). */
-interface PipelineResult { inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; skipped_reason?: import('./extract.ts').ExtractFailureReason; write_gate?: GateTally; fence_refused?: number; would_dedup_same_page?: number; withdrawn_skipped?: number; refused?: ManagedFactsRefusal[] }
+interface PipelineResult { inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; skipped_reason?: import('./extract.ts').ExtractFailureReason; write_gate?: GateTally; fence_refused?: number; would_dedup_same_page?: number; dedup_vetoed?: number; withdrawn_skipped?: number; refused?: ManagedFactsRefusal[] }
 
 interface ParsedPageInput {
   slug: string;
@@ -578,6 +600,8 @@ export async function runFactsPipeline(
   fence_refused?: number;
   /** #6333 shadow (never a drop): facts the same-page rewording rule would have treated as duplicates. */
   would_dedup_same_page?: number;
+  /** sb2-02 (GST-5459): near-duplicate cosine drops vetoed (under 'on') or observed (under 'shadow') by the dedup safety guard. */
+  dedup_vetoed?: number;
   /** #6506: candidates skipped because the exact claim was forgotten in this source and visibility. */
   withdrawn_skipped?: number;
   /** GBRA-130 A-36 (managed): entity requests refused for their own page; the other entities' facts committed. */
@@ -620,6 +644,7 @@ async function runPipeline(
       // #4819: page provenance for DB-only rows. The turn-path entry
       // (runFactsPipeline) has no page, so it leaves this unset.
       pageSlug: parsedPage.slug,
+      pageFrontmatter: parsedPage.frontmatter,
       observationDate: resolveObservationDate({ slug: parsedPage.slug, frontmatter: parsedPage.frontmatter }),
     },
     ctx,
@@ -639,13 +664,13 @@ async function runSegmentedPipeline(parsedPage: ParsedPageInput, pageId: number,
   const { runSegmentedBackstop } = await import('./backstop-segments.ts');
   const { results } = await runSegmentedBackstop<PipelineResult>({ engine: ctx.engine, page: { id: pageId, body_storage: 'segmented' },
     model: ctx.model ?? await getFactsExtractionModel(ctx.engine), observation: observationDate ? JSON.stringify(observationDate) : null, signal: abortSignal,
-    extract: text => runPipelineWithBody({ turnText: text, isDreamGenerated: false, ref: parsedPage.slug, pageSlug: parsedPage.slug, observationDate }, ctx, abortSignal) });
+    extract: text => runPipelineWithBody({ turnText: text, isDreamGenerated: false, ref: parsedPage.slug, pageSlug: parsedPage.slug, pageFrontmatter: parsedPage.frontmatter, observationDate }, ctx, abortSignal) });
   const sum = (a?: number, b?: number) => a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
   return results.reduce<PipelineResult>((a, b) => ({
     inserted: a.inserted + b.inserted, duplicate: a.duplicate + b.duplicate, superseded: a.superseded + b.superseded,
     fact_ids: [...a.fact_ids, ...b.fact_ids], entity_slugs: [...new Set([...a.entity_slugs, ...b.entity_slugs])],
     skipped_reason: a.skipped_reason ?? b.skipped_reason, write_gate: mergeGateTally(a.write_gate, b.write_gate),
-    fence_refused: sum(a.fence_refused, b.fence_refused), would_dedup_same_page: sum(a.would_dedup_same_page, b.would_dedup_same_page),
+    fence_refused: sum(a.fence_refused, b.fence_refused), would_dedup_same_page: sum(a.would_dedup_same_page, b.would_dedup_same_page), dedup_vetoed: sum(a.dedup_vetoed, b.dedup_vetoed),
     withdrawn_skipped: sum(a.withdrawn_skipped, b.withdrawn_skipped), refused: a.refused || b.refused ? [...a.refused ?? [], ...b.refused ?? []] : undefined,
   }), { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], entity_slugs: [] });
 }
@@ -696,8 +721,8 @@ async function runPipelineWithBody(
   if (!ctx.validFrom && input.observationDate) ctx = { ...ctx, validFrom: new Date(`${input.observationDate.date}T00:00:00.000Z`) };
   const { getCurrentBudgetTracker, withBudgetTracker } = await import('../ai/gateway.ts');
   if (!getCurrentBudgetTracker()) {
-    const { BudgetTracker } = await import('../budget/budget-tracker.ts');
-    const fallback = new BudgetTracker({ label: `facts:${ctx.source}` });
+    const { createBudgetTracker } = await import('../budget/budget-tracker.ts');
+    const fallback = await createBudgetTracker(ctx.engine, { label: `facts:${ctx.source}` });
     return withBudgetTracker(fallback, () => runPipelineBodyInner(input, ctx, abortSignal));
   }
   return runPipelineBodyInner(input, ctx, abortSignal);
@@ -718,7 +743,8 @@ function countWithdrawnSkip(counts: PipelineCounts): void {
  * source text. `counts` accumulates the run's insert counters.
  */
 async function derivedFactWriter(ctx: FactsBackstopCtx, input: PipelineInput, derivation: Awaited<ReturnType<typeof factsDerivation>>,
-  counts: { inserted: number; duplicate: number; superseded: number; fact_ids: number[] }) {
+  counts: { inserted: number; duplicate: number; superseded: number; fact_ids: number[] },
+  originalDedup: OriginalDedupContext) {
   const gateCfg = await derivedGateConfig(ctx.engine);
   const gateInput = derivedGateInput(derivation.trust, ctx.persistenceRequestId);
   const write_gate = emptyGateTally();
@@ -726,11 +752,13 @@ async function derivedFactWriter(ctx: FactsBackstopCtx, input: PipelineInput, de
     decideFactWrite({ ...row, source_text: row.fact.includes('[redacted]') ? input.turnText : null },
       { sourceId: ctx.sourceId, slug, payload: { ...payload, embedding: null }, input: gateInput, cfg: gateCfg });
   /** A DB-only insert: one attributed transaction at the derived tier, gated, with input edges for a new row. */
-  const insertDerivedFact = (newFact: NewFact) => maintenanceTransaction(ctx.engine, tx =>
+  const insertDerivedFact = (newFact: NewFact, originalSubject?: string | null) => maintenanceTransaction(ctx.engine, tx =>
     applyGateDecision(tx, decideFact(newFact, newFact.entity_slug ?? null, { ...newFact }), { table: 'facts', sourceId: ctx.sourceId }, async () => {
-      await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR SHARE', [ctx.sourceId]);
-      const { isFactWithdrawn } = await import('./withdrawal.ts');
-      if (await isFactWithdrawn(tx, ctx.sourceId, null, newFact.fact, newFact.entity_slug ?? null)) { countWithdrawnSkip(counts); return null; }
+      await tx.lockSourceShared(ctx.sourceId);
+      const { isBoundFactWithdrawn } = await import('./withdrawal.ts');
+      if (await isBoundFactWithdrawn(tx, ctx.sourceId, null, newFact.fact, newFact.entity_slug ?? null, originalSubject)) { countWithdrawnSkip(counts); return null; }
+      const origDup = await findBackstopOriginalDuplicate(tx, ctx.sourceId, newFact, newFact.entity_slug ?? null, originalSubject ?? null, newFact.visibility ?? 'private', newFact.source ?? ctx.source, originalDedup);
+      if (origDup !== null) { counts.duplicate += 1; counts.fact_ids.push(origDup); return null; }
       const result = await tx.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: the facts backstop's DB-only fallbacks (unparented / thin-client facts, stub-guard or unresolvable targets, a declined fence lane)
       counts.fact_ids.push(result.id);
       if (result.status === 'inserted') counts.inserted += 1;
@@ -766,12 +794,23 @@ export type SavedFactCheck =
 export async function checkFactAgainstSaved(engine: BrainEngine, sourceId: string,
   f: { fact: string; kind: string; visibility: string; entity_slug: string | null; attributed_to?: NewFact['attributed_to'];
     embedding?: Float32Array | null; embedding_model?: string | null; entity_inferred?: unknown },
-  opts: { source?: FactsBackstopCtx['source']; sessionId?: string | null; excludePrivate?: boolean } = {}): Promise<SavedFactCheck> {
-  const { isFactWithdrawn } = await import('./withdrawal.ts');
-  if (await isFactWithdrawn(engine, sourceId, f.visibility, f.fact, f.entity_slug)) return { verdict: 'withdrawn' };
+  opts: { source?: FactsBackstopCtx['source']; sessionId?: string | null; excludePrivate?: boolean; originalSubject?: string | null } = {}): Promise<SavedFactCheck> {
+  const { isBoundFactWithdrawn } = await import('./withdrawal.ts');
+  if (await isBoundFactWithdrawn(engine, sourceId, f.visibility, f.fact, f.entity_slug, opts.originalSubject)) return { verdict: 'withdrawn' };
   const exact = await decideSingleFact(engine, sourceId, { entity_slug: f.entity_slug, fact: f.fact, kind: f.kind as never, visibility: f.visibility as never, attributed_to: f.attributed_to ?? null }, null,
     undefined, undefined, opts.excludePrivate ? { excludePrivate: true } : {});
   if (exact?.candidate?.id != null) return { verdict: 'duplicate', id: exact.candidate.id };
+  if (opts.originalSubject && opts.originalSubject !== f.entity_slug) {
+    const { findUnrestrictedOriginalDuplicate } = await import('./visibility.ts');
+    const origDup = await findUnrestrictedOriginalDuplicate(
+      engine,
+      sourceId,
+      { entity_slug: f.entity_slug, fact: f.fact, kind: f.kind as never, visibility: f.visibility as never, attributed_to: f.attributed_to ?? null },
+      opts.originalSubject,
+      { embedding: f.entity_inferred ? null : f.embedding ?? null, embeddingModel: f.embedding_model ?? null, lane: opts.source ?? null, remote: opts.excludePrivate === true, excludePrivate: opts.excludePrivate === true },
+    );
+    if (origDup !== null) return { verdict: 'duplicate', id: origDup };
+  }
   if (!f.entity_slug || !f.embedding || f.entity_inferred) return { verdict: 'new' };
   const { cosineSimilarity } = await import('./classify.ts');
   const candidates = await engine.findCandidateDuplicates(
@@ -795,6 +834,148 @@ export async function checkFactAgainstSaved(engine: BrainEngine, sourceId: strin
 }
 
 /** The actual pipeline body — always runs inside a BudgetTracker scope (#4210). */
+function matchBackstopCosineCandidate<T extends { id: number; fact: string; source: string; source_session: string | null; visibility: import('../engine.ts').FactVisibility; embedding?: Float32Array | null; expired_at?: Date | string | null; valid_until?: Date | string | null }>(
+  candidates: readonly T[],
+  embedding: Float32Array,
+  claim: string,
+  threshold: number | null,
+  ctx: { source: FactsBackstopSource; sessionId: string | null; visibility: import('../engine.ts').FactVisibility; dedupVetoMode: DedupVetoMode },
+  cosineSimilarity: (a: Float32Array, b: Float32Array) => number,
+): { matchedId: number | null; vetoed: boolean; samePage: { id: number; score: number } | null } {
+  if (isCaptureLane(ctx.source)) return { matchedId: null, vetoed: false, samePage: null };
+  const now = Date.now();
+  const scored: Array<{ row: T; score: number }> = [];
+  for (const c of candidates) {
+    if (!c.embedding || c.expired_at || c.visibility !== ctx.visibility || (c.valid_until && new Date(c.valid_until).getTime() <= now)) continue;
+    scored.push({ row: c, score: cosineSimilarity(embedding, c.embedding) });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  let sawVeto = false;
+  for (const entry of scored) {
+    if (threshold === null || entry.score < threshold) break;
+    let observed = false;
+    const verdict = cosineVerdict(ctx.source, entry.score, claim, entry.row.fact, threshold, {
+      mode: 'drop_only',
+      veto: { mode: ctx.dedupVetoMode, onVeto: () => { observed = true; } },
+    });
+    if (verdict === 'duplicate') return { matchedId: entry.row.id, vetoed: observed, samePage: null };
+    if (observed) sawVeto = true;
+  }
+  for (const entry of scored) {
+    if (wouldDedupSamePage({ source: ctx.source, sessionId: ctx.sessionId, visibility: ctx.visibility }, entry.row, entry.score, claim, { mode: ctx.dedupVetoMode })) {
+      return { matchedId: null, vetoed: sawVeto, samePage: { id: entry.row.id, score: entry.score } };
+    }
+  }
+  return { matchedId: null, vetoed: sawVeto, samePage: null };
+}
+
+interface OriginBinding {
+  visibility: 'private' | 'world';
+  fenceable: boolean;
+  originalSubjects: ReadonlyMap<ExtractedFact, string>;
+}
+
+interface OriginalDedupContext {
+  remote: boolean;
+  excludePrivate: boolean;
+  dedupVetoMode: DedupVetoMode;
+}
+
+async function resolveBackstopOriginalDedup(ctx: FactsBackstopCtx, dedupVetoMode: DedupVetoMode): Promise<OriginalDedupContext> {
+  const remote = ctx.operationContext ? ctx.operationContext.remote !== false : ctx.remote === true;
+  const { resolveExcludePrivatePages } = await import('../search/private-visibility.ts');
+  return { remote, excludePrivate: remote ? await resolveExcludePrivatePages(ctx.engine, true) : false, dedupVetoMode };
+}
+
+async function findBackstopOriginalDuplicate(
+  engine: BrainEngine,
+  sourceId: string,
+  f: { fact: string; kind?: NewFact['kind']; attributed_to?: FactAttribution | null; embedding?: Float32Array | null; embedding_model?: string | null; entity_inferred?: unknown },
+  resolvedSlug: string | null,
+  originalSubject: string | null,
+  visibility: 'private' | 'world',
+  lane: string,
+  dedup: OriginalDedupContext,
+  onVeto?: () => void,
+): Promise<number | null> {
+  if (!originalSubject || originalSubject === resolvedSlug) return null;
+  const { findUnrestrictedOriginalDuplicate } = await import('./visibility.ts');
+  return findUnrestrictedOriginalDuplicate(
+    engine,
+    sourceId,
+    { entity_slug: resolvedSlug, fact: f.fact, kind: f.kind ?? 'fact', visibility, attributed_to: f.attributed_to ?? null },
+    originalSubject,
+    { embedding: f.entity_inferred ? null : f.embedding ?? null, embeddingModel: f.embedding_model ?? null, lane, ...dedup, onVeto },
+  );
+}
+
+function normalizeOriginSourceSlug(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/[?#].*$/, '').replace(/^\.\/|^\/+/, '').replace(/\/+$/, '').replace(/\.md$/i, '');
+  return cleaned ? normalizeSlug(cleaned) : undefined;
+}
+
+/**
+ * GST-6589: resolve visibility and bind facts from member-access-restricted
+ * origins (applied folder/page rules, pending coverage, unreadable access
+ * state, or frontmatter readable_by) to their origin slug before dedup and
+ * writing. Plain visibility: private pages without member-access restrictions
+ * take the normal path unchanged.
+ */
+async function prepareOriginBinding(
+  ctx: FactsBackstopCtx,
+  input: PipelineInput,
+  rawFacts: ExtractedFact[],
+  managed: ManagedFactsSession | null,
+  resolveEntitySlugWithSource: typeof import('../entities/resolve.ts').resolveEntitySlugWithSource,
+): Promise<{
+  binding: OriginBinding;
+  facts: ExtractedFact[];
+  dropped: number[];
+  resolveForRun: typeof resolveEntitySlugWithSource;
+}> {
+  const { resolveDefaultVisibility, originAccessRestricted } = await import('./visibility.ts');
+  const rawOrigin = input.pageSlug ?? normalizeOriginSourceSlug(ctx.sourceSlug);
+  const originSlug = rawOrigin && offRulePage({ slug: rawOrigin, source: 'exact_page' }) ? rawOrigin : undefined;
+  const restricted = originSlug
+    ? await originAccessRestricted(ctx.engine, ctx.sourceId, originSlug, input.pageSlug ? input.pageFrontmatter : undefined)
+    : false;
+  const visibility = restricted ? 'private' : (ctx.visibility ?? (await resolveDefaultVisibility(ctx.engine)));
+  const normalized = normalizeBackstopAttribution(rawFacts, ctx, input.pageSlug);
+  const originalSubjects = new Map<ExtractedFact, string>();
+  if (!restricted) {
+    const inferred = await inferMissingSubjects(ctx, normalized, visibility, input.pageSlug, managed);
+    const { facts, dropped } = await dedupCapturedFacts(ctx, inferred, visibility, resolveEntitySlugWithSource);
+    return { binding: { visibility, fenceable: true, originalSubjects }, facts, dropped, resolveForRun: resolveEntitySlugWithSource };
+  }
+  const snap = await ctx.engine.readPageSnapshot(originSlug!, { sourceId: ctx.sourceId, includeDeleted: true });
+  const boundSlug = snap?.page.slug ?? originSlug!;
+  const fenceable = snap !== null && snap.page.deleted_at == null;
+  if (managed) {
+    const managedTarget = fenceable ? offRulePage(await resolveEntitySlugWithSource(ctx.engine, ctx.sourceId, boundSlug)) : null;
+    if (!managedTarget || managedTarget.source === 'fallback_slugify' || managedTarget.slug !== boundSlug) {
+      const { opError } = await import('../ops/contract.ts');
+      throw opError(
+        'writer_coordinator_required',
+        `Cannot bind managed facts from restricted origin "${boundSlug}" because it does not resolve to that live page.`,
+        'Sync or restore the restricted origin page first so managed publication can bind facts onto it without escaping to another page.',
+      );
+    }
+  }
+  const bound: ExtractedFact[] = [];
+  for (const f of normalized) {
+    const copy = { ...f, entity_slug: boundSlug, entity_inferred: undefined };
+    if (f.entity_slug && f.entity_slug !== boundSlug) {
+      const original = offRulePage(await resolveEntitySlugWithSource(ctx.engine, ctx.sourceId, f.entity_slug));
+      if (original && original.source !== 'fallback_slugify' && original.slug !== boundSlug) originalSubjects.set(copy, original.slug);
+    }
+    bound.push(copy);
+  }
+  const resolveForRun: typeof resolveEntitySlugWithSource = async () => ({ slug: boundSlug, source: 'exact_page' as const });
+  const { facts, dropped } = await dedupCapturedFacts(ctx, bound, visibility, resolveForRun);
+  return { binding: { visibility, fenceable, originalSubjects }, facts, dropped, resolveForRun };
+}
+
 async function runPipelineBodyInner(
   input: PipelineInput,
   ctx: FactsBackstopCtx,
@@ -804,7 +985,7 @@ async function runPipelineBodyInner(
   const { resolveEntitySlugWithSource } = await import('../entities/resolve.ts');
   const { cosineSimilarity } = await import('./classify.ts');
   const { writeFactsToFence, lookupSourceLocalPath } = await import('./fence-write.ts');
-  const { isFactWithdrawn } = await import('./withdrawal.ts');
+  const { isBoundFactWithdrawn } = await import('./withdrawal.ts');
 
   if (abortSignal?.aborted) {
     return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], entity_slugs: [] };
@@ -875,18 +1056,19 @@ async function runPipelineBodyInner(
     return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], entity_slugs: [], skipped_reason: outcome.reason };
   }
 
-  // [ENG-8] Explicit ctx.visibility wins; unset resolves the operator-set
-  // facts.default_visibility (fail-closed to 'private').
-  const { resolveDefaultVisibility } = await import('./visibility.ts');
-  const visibility = ctx.visibility ?? (await resolveDefaultVisibility(ctx.engine));
-  // #5888: one exact-duplicate check for the capture lanes, before either writer.
-  const { facts, dropped } = await dedupCapturedFacts(ctx, await inferMissingSubjects(ctx, ctx.speaker ? outcome.facts.map(f => asAgentSpoken(f)) : outcome.facts, visibility, input.pageSlug, managed), visibility, resolveEntitySlugWithSource);
+  // [ENG-8] + #5888 + GST-6589: resolve visibility, bind restricted-origin facts, and dedup capture lanes before either writer.
+  const { binding, facts, dropped, resolveForRun } = await prepareOriginBinding(ctx, input, outcome.facts, managed, resolveEntitySlugWithSource);
+  const visibility = binding.visibility;
   if (!managed) await assertAmbientCaptureAdmissible(ctx.engine, ctx.source);
-  if (managed) return withCaptureDrops(dropped, facts.length || !dropped.length ? await publishManagedFacts(ctx.engine, managed, ctx, facts, visibility, input.pageSlug, { withdrawn: 'skip' }) : null);
+  if (managed) {
+    return withCaptureDrops(dropped, facts.length || !dropped.length ? await publishManagedFacts(ctx.engine, managed, ctx, facts,
+      visibility, input.pageSlug, { withdrawn: 'skip', originalSubjects: binding.originalSubjects }) : null);
+  }
 
   const counts: PipelineCounts = { inserted: 0, duplicate: dropped.length, superseded: 0, fact_ids: [...dropped] };
-  let wouldDedupSamePageCount = 0;
-  const writer = await derivedFactWriter(ctx, input, derivation, counts);
+  let wouldDedupSamePageCount = 0, dedupVetoedCount = 0; const dedupVetoMode = await readDedupVetoMode(ctx.engine);
+  const originalDedup = await resolveBackstopOriginalDedup(ctx, dedupVetoMode);
+  const writer = await derivedFactWriter(ctx, input, derivation, counts, originalDedup);
   const { insertDerivedFact, write_gate } = writer;
   // Cathedral 5: slugs whose fence-write actually inserted a fact this run.
   const fencedSlugs = new Set<string>();
@@ -909,14 +1091,14 @@ async function runPipelineBodyInner(
     if (filter === 'high-only' && f.notability !== 'high') continue;
 
     const resolved = offRulePage(f.entity_slug
-      ? await resolveEntitySlugWithSource(ctx.engine, ctx.sourceId, f.entity_slug)
+      ? await resolveForRun(ctx.engine, ctx.sourceId, f.entity_slug)
       : null);
     const resolvedSlug = resolved?.source === 'fallback_slugify' ? null : resolved?.slug ?? null;
     const resolutionSource = resolved?.source ?? null;
 
-    // B-10: a claim withdrawn for this entity, at any visibility, is never
-    // re-written; the fence writer and the DB-only insert recheck under lock.
-    if (await isFactWithdrawn(ctx.engine, ctx.sourceId, null, f.fact, resolvedSlug)) { countWithdrawnSkip(counts); continue; }
+    // B-10: a claim withdrawn for this entity (or its pre-binding target), at any visibility, is never re-written.
+    const originalSubject = binding.originalSubjects.get(f) ?? null;
+    if (await isBoundFactWithdrawn(ctx.engine, ctx.sourceId, null, f.fact, resolvedSlug, originalSubject)) { countWithdrawnSkip(counts); continue; }
 
     // Dedup against DB candidates (correct per Codex Q7: fence rows
     // have no embeddings; FS lock + sync invariant means DB == fence
@@ -930,18 +1112,13 @@ async function runPipelineBodyInner(
         f.fact,
         { embedding: f.embedding, embeddingModel: f.embedding_model, k: DEDUP_CANDIDATE_LIMIT, attributedTo: f.attributed_to ?? null, excludeMemberPages: true },
       );
-      let top: { row: typeof candidates[number]; score: number } | null = null;
-      for (const c of candidates) {
-        if (!c.embedding) continue;
-        const s = cosineSimilarity(f.embedding, c.embedding);
-        if (!top || s > top.score) top = { row: c, score: s };
-      }
-      if (top && cosineVerdict(ctx.source, top.score, f.fact, top.row.fact, (await readSupersessionThreshold(ctx.engine, f.embedding_model, f.embedding.length)).threshold) === 'duplicate') {
-        matchedExistingId = top.row.id;
-      } else if (top && wouldDedupSamePage({ source: ctx.source, sessionId: ctx.sessionId, visibility }, top.row, top.score, f.fact)) {
-        wouldDedupSamePageCount++; warnSamePageShadow(ctx.sessionId, top.row.id, top.score);
-      }
+      const threshold = (await readSupersessionThreshold(ctx.engine, f.embedding_model, f.embedding.length)).threshold;
+      const match = matchBackstopCosineCandidate(candidates, f.embedding, f.fact, threshold, { source: ctx.source, sessionId: ctx.sessionId, visibility, dedupVetoMode }, cosineSimilarity);
+      if (match.vetoed) dedupVetoedCount++;
+      if (match.matchedId !== null) matchedExistingId = match.matchedId;
+      else if (match.samePage) { wouldDedupSamePageCount++; warnSamePageShadow(ctx.sessionId, match.samePage.id, match.samePage.score); }
     }
+    if (matchedExistingId === null) matchedExistingId = await findBackstopOriginalDuplicate(ctx.engine, ctx.sourceId, f, resolvedSlug, originalSubject, visibility, ctx.source, originalDedup, () => { dedupVetoedCount++; });
 
     if (matchedExistingId !== null) {
       counts.duplicate += 1;
@@ -952,7 +1129,7 @@ async function runPipelineBodyInner(
     survived.push({ f, resolvedSlug, resolutionSource });
   }
 
-  const shadow = wouldDedupSamePageCount ? { would_dedup_same_page: wouldDedupSamePageCount } : {};
+  const shadow = { ...(wouldDedupSamePageCount ? { would_dedup_same_page: wouldDedupSamePageCount } : {}), ...(dedupVetoedCount ? { dedup_vetoed: dedupVetoedCount } : {}) };
   if (survived.length === 0) {
     return { ...counts, entity_slugs: [], write_gate, ...shadow };
   }
@@ -962,7 +1139,7 @@ async function runPipelineBodyInner(
   const byEntity = new Map<string, SurvivedFact[]>();
   const unparented: SurvivedFact[] = [];
   for (const s of survived) {
-    if (s.resolvedSlug === null) {
+    if (s.resolvedSlug === null || !binding.fenceable) {
       unparented.push(s);
     } else {
       const list = byEntity.get(s.resolvedSlug) ?? [];
@@ -1023,7 +1200,7 @@ async function runPipelineBodyInner(
       valid_from: factEventTime(f, ctx),
       context: withSpeakerNote(ctx.speaker, annotateUnverifiedResolution(ctx.sourceSlug ?? input.pageSlug ?? null, resolutionSource, f.entity_inferred)),
     };
-    await insertDerivedFact(newFact); // legacy DB-only fallback for unparented / thin-client facts (no entity page to fence onto)
+    await insertDerivedFact(newFact, binding.originalSubjects.get(f)); // legacy DB-only fallback for unparented / thin-client facts (no entity page to fence onto)
   }
 
   if (localPath === null) {
@@ -1040,6 +1217,7 @@ async function runPipelineBodyInner(
 
     const inputFacts = group.map(({ f, resolutionSource }) => ({
       fact: f.fact,
+      originalSubject: binding.originalSubjects.get(f),
       kind: f.kind,
       notability: f.notability,
       source: f.source,
@@ -1071,7 +1249,7 @@ async function runPipelineBodyInner(
 
     const result = await writeFactsToFence(
       ctx.engine,
-      { sourceId: ctx.sourceId, localPath, slug, resolutionSource: groupResolutionSource, automatic: true },
+      { sourceId: ctx.sourceId, localPath, slug, resolutionSource: groupResolutionSource, automatic: true, remote: originalDedup.remote, excludePrivate: originalDedup.excludePrivate },
       keptFacts,
       derivation,
     );
@@ -1112,7 +1290,7 @@ async function runPipelineBodyInner(
           valid_from: factEventTime(f, ctx),
           context: withSpeakerNote(ctx.speaker, ctx.sourceSlug ?? input.pageSlug ?? null),
         };
-        await insertDerivedFact(newFact); // stub-guard / unresolvable-target fallback for unprefixed or fallback-resolved entity slugs (no fenceable page or usable tree)
+        await insertDerivedFact(newFact, binding.originalSubjects.get(f)); // stub-guard / unresolvable-target fallback for unprefixed or fallback-resolved entity slugs (no fenceable page or usable tree)
       }
       continue;
     }
@@ -1141,12 +1319,14 @@ async function runPipelineBodyInner(
           valid_from: factEventTime(f, ctx),
           context: withSpeakerNote(ctx.speaker, result.databaseOnlyReason === 'file_database_drift' ? annotateUnverifiedResolution(ctx.sourceSlug ?? input.pageSlug ?? null, groupResolutionSource, f.entity_inferred) : ctx.sourceSlug ?? input.pageSlug ?? null),
         };
-        await insertDerivedFact(newFact); // DB-only fallback when the fence lane declined the write (write_through opt-out race / localPath echo)
+        await insertDerivedFact(newFact, binding.originalSubjects.get(f)); // DB-only fallback when the fence lane declined the write (write_through opt-out race / localPath echo)
       }
       continue;
     }
 
     counts.inserted += result.inserted;
+    if (result.withdrawnSkipped) counts.withdrawn_skipped = (counts.withdrawn_skipped ?? 0) + result.withdrawnSkipped;
+    if (result.duplicateIds?.length) { counts.duplicate += result.duplicateIds.length; counts.fact_ids.push(...result.duplicateIds); }
     counts.fact_ids.push(...result.ids);
     if (result.inserted > 0) fencedSlugs.add(slug);
   }

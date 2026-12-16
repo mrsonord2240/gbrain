@@ -11,6 +11,7 @@
  * which owns the outcome reducer (see recordDecisionReceipts).
  * Contract: docs/architecture/decide.md.
  */
+import { splitProviderModelId } from '../../model-id.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
 import { loadConfigSnapshot } from '../../config-snapshot.ts';
@@ -36,6 +37,20 @@ import {
 } from './types.ts';
 
 export * from './types.ts';
+export {
+  aggregateDeciderReliability,
+  formatDeciderReliabilityText,
+  readDeciderReliability,
+  type AggregateReliabilityInput,
+  type DeciderReliabilityReport,
+  type DeciderReliabilitySummary,
+  type ModelReliability,
+  type ReliabilityCounts,
+  type ReliabilityDenominators,
+  type ReliabilityLatencyBucket,
+  type ResolvedModelStat,
+  type SlotReliability,
+} from './reliability.ts';
 
 export interface DecideContext {
   /** Needed for egress page checks, the spend ledger and the daily cap. */
@@ -262,7 +277,7 @@ async function runLlm(req: DecideRequest, cfg: DecideConfig, a: RunArgs): Promis
   let outputTokens = 0;
   let baseUrl: string | undefined;
   try {
-    const recipe = getRecipe(model.split(':')[0]!);
+    const recipe = getRecipe(splitProviderModelId(model).provider?.toLowerCase() ?? '');
     baseUrl = recipe ? requireConfig().base_urls?.[recipe.id] ?? recipe.base_url_default : undefined;
   } catch { /* identity falls back to the requested id */ }
   try {

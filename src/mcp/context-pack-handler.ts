@@ -16,6 +16,7 @@ import { readPressureGate } from '../core/context/pressure.ts';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
+import { withEngineScope } from '../core/engine-scope.ts';
 import type { ContextPackHandler } from '../core/context/resolve-ipc.ts';
 import { CONTEXT_PACK_SERVER_BUDGET_MS } from '../core/context/resolve-ipc.ts';
 import { assembleContextPack } from '../core/context/turn-context.ts';
@@ -30,11 +31,10 @@ import { corpusSpoolDir, parseWbFileName } from '../core/context/corpus-segments
 import { freezeSessionSource, resolveCorpusFileSource } from '../core/context/corpus-source.ts';
 import { loadCoreBlock } from '../core/core-memory.ts';
 import { opError } from '../core/ops/contract.ts';
-import { atRiskLineFromEngine, coreTrustIdentity, learnedLineFromEngine } from '../core/context/openclaw-core.ts';
+import { atRiskLineFromEngine, coreTrustIdentity, isV2CoreIdentity, learnedLineFromEngine } from '../core/context/openclaw-core.ts';
 import type { TurnContextResult } from '../core/context/turn-context.ts';
 import { attachBrief, briefEnabled, resetBriefLedger, sessionStartBrief, SESSION_BRIEF_CUTOFF_MS, withBriefDeadline } from '../core/context/proactive-brief.ts';
 import { proactiveEligibility } from '../core/eligibility/registry.ts';
-import { readHotMemorySessionOnly } from '../core/facts/meta-hook.ts';
 import { fitSessionStartSections, type SessionStartSection } from '../core/context/session-start-sections.ts';
 import type { FirstSessionLane } from '../core/onboard/first-session.ts';
 
@@ -68,7 +68,7 @@ async function serveCorpusDir(engine: BrainEngine): Promise<string> {
 async function coreForSession(engine: BrainEngine, sourceId: string): Promise<TurnContextResult['core'] | null> {
   try {
     const block = await loadCoreBlock(engine, { sessionSourceId: sourceId, excludePrivate: true });
-    return { text: block.text, revision: block.revision, chars_used: block.chars_used, chars_limit: block.chars_limit, truncated: block.truncated };
+    return { text: block.text, revision: block.revision, chars_used: block.chars_used, chars_limit: block.chars_limit, truncated: block.truncated, pages: block.pages.map((p) => ({ source_id: p.source_id, slug: p.slug, chars: p.chars })) };
   } catch {
     return null;
   }
@@ -95,9 +95,11 @@ async function firstSessionFor(engine: BrainEngine, req: { trigger?: string; har
 export function makeContextPackIpcHandler(
   engine: BrainEngine,
   defaultSource: string,
-  opts: { firstSessionLane?: FirstSessionLane } = {},
+  opts: { firstSessionLane?: FirstSessionLane; deadlineMs?: number } = {},
 ): ContextPackHandler {
-  return async (req, progress) => {
+  const scoped = (fn: ContextPackHandler): ContextPackHandler =>
+    (req, progress) => withEngineScope(engine, () => fn(req, progress));
+  return scoped(async (req, progress) => {
     const startedAt = Date.now();
     const sessionId =
       typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId : null;
@@ -109,17 +111,20 @@ export function makeContextPackIpcHandler(
     // array is a CONFIRMED empty manifest and settles the poll.
     const sessionSource = typeof req.sourceId === 'string' && req.sourceId.trim() ? req.sourceId : defaultSource;
     if (req.coreOnly === true) {
-      // #5575 ENG-11: the trust identity is read before the core content; a
-      // client memo whose identity still matches is revalidated without assembly.
-      const identity = await coreTrustIdentity(engine);
+      // #5575 ENG-11 + sb2-01 A1: the v2 trust identity (brain, sources, trust
+      // policy generation/eligibility, and world withdrawal digest) is read
+      // before the core content; a client memo whose v2 identity still matches
+      // is revalidated without assembly, and an unreadable identity fails closed.
+      const identity = await coreTrustIdentity(engine, sessionSource);
       // The OpenClaw lane reads the pressure gate on the same fetch; it checks remember's availability itself.
       const pressure = await readPressureGate(engine, true).catch(() => null);
       const learned = await learnedLineFromEngine(engine, sessionSource);
       const atRisk = req.atRisk === true && opts.firstSessionLane === 'owner' ? await atRiskLineFromEngine(engine, sessionSource) : null;
       const base = { text: '', pointers: [], factsCount: 0, mode: 'pack' as const, ...(pressure ? { pressure } : {}), ...(learned ? { learned } : {}), ...(atRisk ? { atRisk } : {}) };
-      if (identity !== null && identity === req.coreIdentity) return { ...base, coreTrust: { identity, unchanged: true } };
+      if (identity === null) return base;
+      if (isV2CoreIdentity(identity) && identity === req.coreIdentity) return { ...base, coreTrust: { identity, unchanged: true } };
       const core = await coreForSession(engine, sessionSource);
-      return { ...base, ...(core ? { core } : {}), ...(core && identity !== null ? { coreTrust: { identity, unchanged: false } } : {}) };
+      return { ...base, ...(core ? { core } : {}), ...(core ? { coreTrust: { identity, unchanged: false } } : {}) };
     }
     // #6268: the transport's bound-source check [CX2-10] already refuses a
     // foreign sourceId; the handler refuses too (direct callers), never
@@ -234,28 +239,33 @@ export function makeContextPackIpcHandler(
     const first = wantsSections && req.sections!.includes('first_session') ? await firstSessionFor(engine, req, sessionSource, sessionId, opts.firstSessionLane) : null;
     const firstSections = first?.section ? fitSessionStartSections([first.section]).kept : [];
     if (progress && first) progress.assembled = { text: '', pointers: [], factsCount: 0, mode: 'pack', sections: firstSections, firstSession: first.state };
+    const deadlineAt = startedAt + (opts.deadlineMs ?? CONTEXT_PACK_SERVER_BUDGET_MS);
+    const checkpointLinks = sessionId
+      ? (await getCheckpointManifest(engine, sessionSource, null, sessionId)) ?? []
+      : undefined;
     const result = await assembleContextPack(engine, {
       sourceId: sessionSource,
       entities,
       sessionId: sessionId ?? undefined,
-      sessionOnly: await readHotMemorySessionOnly(engine),
       since: state?.last_wake_at ?? undefined,
       maxEntities: PUSH_PACK_MAX_ENTITIES,
-      deadlineMs: CONTEXT_PACK_SERVER_BUDGET_MS,
+      deadlineAt,
       // #8377 (decision A): injected into a model's context, so hot and entity facts below the owner's tier are quoted.
       untrusted: true,
       // includePrivate NEVER set on the push path (D2=A).
       // Cathedral 5: banked checkpoint links ride the assembled pack so the
       // post-compaction SessionStart renders them (fail-open []; links that
       // missed this pack surface on the next boundary — at-least-once).
-      ...(sessionId
-        ? { checkpointLinks: (await getCheckpointManifest(engine, sessionSource, null, sessionId)) ?? [] }
-        : {}),
+      ...(checkpointLinks !== undefined ? { checkpointLinks } : {}),
     });
     if (first) {
       result.sections = firstSections;
       result.firstSession = first.state;
     }
+    // If the IPC backstop already fired before this pack was assembled, the caller never received it:
+    // skip trailing session-state writes so stale standingEntities cannot overwrite newer compact-bank
+    // writes and lastWakeAt never advances past undelivered changes.
+    if (progress?.timedOut) return result;
     // The transport's backstop returns this pack if the work below runs past it (core lands on it when it arrives).
     if (progress) progress.assembled = result;
     const core = typeof req.trigger === 'string' && req.trigger.startsWith('session-start') ? await coreForSession(engine, sessionSource) : null;
@@ -311,5 +321,5 @@ export function makeContextPackIpcHandler(
       return attachBrief(result, brief);
     }
     return result;
-  };
+  });
 }

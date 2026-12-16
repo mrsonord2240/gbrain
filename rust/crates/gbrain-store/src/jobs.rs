@@ -68,9 +68,12 @@
 mod access_tokens;
 mod attachments;
 mod checks;
+pub(crate) use checks::numeric_text;
 mod client_grants;
 mod credential_binding;
+mod doctor_credentials;
 mod drain_lease;
+mod dream_reads;
 mod facts_extraction;
 mod health;
 mod inbox;
@@ -109,7 +112,9 @@ pub(crate) use inbox::purge_probe_inbox_rows;
 pub use insight::InsightSpec;
 use mutations::add_token;
 pub use mutations::{DelayOpts, TokenDelta};
+pub(crate) use oauth_clients::dangling_clients_in as dangling_oauth_clients_in;
 pub(crate) use oauth_clients::remove_source_rows as remove_oauth_source_rows;
+pub(crate) use oauth_clients::source_client_in as source_oauth_client_in;
 pub use oauth_clients::{ClientInsert, ClientPatch, ClientPatchGuard};
 pub(crate) use oauth_clients::{
     carry_over_format_5_clients, live_client_ids, remove_client, seed_client,
@@ -916,6 +921,7 @@ fn delete_row(tx: &mut dyn KvWrite, row: &JobRecord) -> Result<()> {
         tx.delete(&k)?;
     }
     subagent::delete_job_rows(tx, row.id)?;
+    crate::facts::part7_repair33::clear_impact_job_id_in(tx, row.id)?;
     for child in ids_under(tx, &child_prefix(row.id))? {
         if let Some(old) = load(tx, child)? {
             let mut new = old.clone();

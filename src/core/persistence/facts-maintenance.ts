@@ -44,6 +44,8 @@ export interface ManagedFactsResult {
   withdrawn_skipped?: number;
   /** #6333 shadow: same-page rewordings the managed preparer counted; nothing was dropped. */
   would_dedup_same_page?: number;
+  /** sb2-02 (GST-5459): near-duplicate cosine drops vetoed (under 'on') or observed (under 'shadow') by the dedup safety guard. */
+  dedup_vetoed?: number;
   /** GBRA-130 A-36: entity requests that ended refused for their own page; the other entities' facts committed. */
   refused?: ManagedFactsRefusal[];
 }
@@ -51,6 +53,7 @@ export interface ManagedFactsRefusal { slug: string; code: string; request_id: s
 export interface ManagedFactOrigin { slug: string; pageId: number; revision: string; }
 export type FrozenExtractedFact = Omit<NewFact, 'embedding' | 'valid_from' | 'valid_until' | 'expired_at'> & {
   embedding: number[] | null; valid_from: string | null; valid_until: string | null;
+  original_entity_slug?: string | null;
   /** #5836: a write-time inferred subject dedups exact text only, never superseding or dropping a similar fact. */
   entity_inferred?: InferredVia;
 };
@@ -370,6 +373,7 @@ async function collectManagedFacts(engine: BrainEngine, session: ManagedFactsSes
       result.fact_ids.push(...(out.fact_ids as number[] ?? []));
       if (out.withdrawn_skipped) result.withdrawn_skipped = (result.withdrawn_skipped ?? 0) + Number(out.withdrawn_skipped);
       if (out.would_dedup_same_page) result.would_dedup_same_page = (result.would_dedup_same_page ?? 0) + Number(out.would_dedup_same_page);
+      if (out.dedup_vetoed) result.dedup_vetoed = (result.dedup_vetoed ?? 0) + Number(out.dedup_vetoed);
       if (out.inserted && out.fenced && !result.entity_slugs.includes(row.slug)) result.entity_slugs.push(row.slug);
     }
   }
@@ -633,7 +637,7 @@ async function readmitMovedFacts(engine: BrainEngine, followUp: ManagedFactsSess
 
 export async function publishManagedFacts(engine: BrainEngine, session: ManagedFactsSession, ctx: FactsBackstopCtx,
   facts: ExtractedFact[], visibility: 'private' | 'world', pageSlug?: string,
-  options: { supersede?: boolean; explicitContext?: boolean; attributeFallback?: boolean; withdrawn?: 'skip' } = {}): Promise<ManagedFactsResult> {
+  options: { supersede?: boolean; explicitContext?: boolean; attributeFallback?: boolean; withdrawn?: 'skip'; originalSubjects?: ReadonlyMap<ExtractedFact, string> } = {}): Promise<ManagedFactsResult> {
   const embedded = facts.some(fact => fact.embedding !== null && fact.embedding !== undefined);
   if (embedded) await assertManagedFactsEmbedding(engine, session.config, session.embedding);
   const sourceId = session.authority.sourceId;
@@ -653,9 +657,11 @@ export async function publishManagedFacts(engine: BrainEngine, session: ManagedF
     await authorizeWrite(engine, session.authority, 'extract_facts', slug);
     await authorizePageVisibility(engine, session.authority, slug);
     const group = groups.get(slug) ?? [];
+    const originalSubject = options.originalSubjects?.get(fact);
     const context = options.explicitContext ? fact.context ?? null : withSpeakerNote(ctx.speaker, ctx.sourceSlug ?? pageSlug ?? null);
     // #5836: an inferred subject carries its provenance note into the fence cell and the row.
     group.push({ ...fact, entity_slug: attributed, visibility, context: fact.entity_inferred ? appendContextNote(context, inferenceNote(fact.entity_inferred)) : context,
+      ...(originalSubject && originalSubject !== attributed ? { original_entity_slug: originalSubject } : {}),
       embedding: fact.embedding ? Array.from(fact.embedding) : null,
       valid_from: factEventTime(fact, ctx)?.toISOString() ?? null, valid_until: fact.valid_until?.toISOString() ?? null });
     groups.set(slug, group);

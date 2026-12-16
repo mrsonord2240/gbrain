@@ -207,7 +207,8 @@ async function beforeAgentStart(event, ctx) {
   const t0 = Date.now();
   const pins = typeof s.pinned_block === 'string' && s.pinned_block !== '';
   const sections = event && event.systemPromptOptions && event.systemPromptOptions.sections;
-  if (pins && sections && typeof sections === 'object') sections[SECTION] = s.pinned_block;
+  const pinsSupplied = pins && !!sections && typeof sections === 'object';
+  if (pinsSupplied) sections[SECTION] = s.pinned_block;
   const finish = (line, block) => {
     log({ ms: Date.now() - t0, pins: pins ? (s.pinned_ids || []).length : 0, ...line });
     return block ? { message: { customType: MESSAGE_TYPE, content: block, display: false } } : undefined;
@@ -219,12 +220,14 @@ async function beforeAgentStart(event, ctx) {
   if (!w) return finish({ outcome: 'error', code: 'skill_resolver_worker_unavailable' });
   const key = sessionOf(ctx);
   const reset = resetNext.delete(key);
-  const hidden = hiddenFrom(event, s);
-  const exclude = [...(Array.isArray(s.pinned_ids) ? s.pinned_ids : []), ...(Array.isArray(s.exclude_ids) ? s.exclude_ids : []), ...hidden].slice(0, 1024);
+  const runtimeHidden = hiddenFrom(event, s);
+  const hidden = [...new Set([...(Array.isArray(s.exclude_ids) ? s.exclude_ids : []), ...runtimeHidden])].slice(0, 1024);
+  const hiddenSet = new Set(hidden);
+  const preloaded = pinsSupplied && Array.isArray(s.pinned_ids) ? s.pinned_ids.filter((id) => !hiddenSet.has(id)).slice(0, 1024) : [];
   const cold = !warm;
   const deadline = cold ? COLD_DEADLINE_MS : warmDeadline(s);
-  const input = { message: text, session_id: key, harness: 'pi', top_k: Number.isInteger(s.top_k) ? s.top_k : 3, exclude, ...(typeof s.top_gate === 'number' ? { top_gate: s.top_gate } : {}), ...(reset ? { reset_session: true } : {}) };
-  const reply = await ask(w, { type: 'resolve', input, catalog: s.catalog, deadlineMs: deadline - 5, floor: s.min_match || null, dirs: s.skill_dirs || [] }, deadline);
+  const input = { message: text, session_id: key, harness: 'pi', top_k: Number.isInteger(s.top_k) ? s.top_k : 3, ...(typeof s.top_gate === 'number' ? { top_gate: s.top_gate } : {}), ...(reset ? { reset_session: true } : {}) };
+  const reply = await ask(w, { type: 'resolve', input, catalog: s.catalog, deadlineMs: deadline - 5, floor: s.min_match || null, dirs: s.skill_dirs || [], hidden, preloaded }, deadline);
   if (reply.late) {
     if (reset) resetNext.add(key);
     timeouts += 1;
@@ -236,7 +239,7 @@ async function beforeAgentStart(event, ctx) {
   const names = Array.isArray(reply.names) ? reply.names : [];
   commit(w, reply.id);
   const outcome = names.length ? 'suggested' : reply.no_skill_reason || (reply.budget_exhausted ? 'budget' : reply.deduped ? 'deduped' : 'no_match');
-  return finish({ outcome, suggested: names, strengths: reply.strengths, hidden: hidden.length, code: reply.code || null }, names.length ? reply.block : '');
+  return finish({ outcome, suggested: names, strengths: reply.strengths, hidden: runtimeHidden.length, code: reply.code || null }, names.length ? reply.block : '');
 }
 
 export default function gbrainSkillResolver(pi) {
@@ -271,16 +274,15 @@ export async function selfTest(message) {
 `;
 
 const OPENCLAW_REBUILD = "harness: 'openclaw' }, { home })";
-const OPENCLAW_COMMIT = "if (p && loaded.lib) loaded.lib.commitSessionAsync(home, p.key, p.delta).catch(() => {});\n    return;";
+const OPENCLAW_COMMIT_ACK = "type: 'committed'";
 
-/** The OpenClaw worker with two changes: rebuilds use harness pi, and every commit is acknowledged once it settles. */
+/** The OpenClaw worker with rebuilds targeted to harness pi (commit acknowledgements are native in the OpenClaw worker). */
 export function piSkillWorkerJs(): string {
   const base = openclawSkillWorkerJs();
-  if (!base.includes(OPENCLAW_REBUILD) || !base.includes(OPENCLAW_COMMIT)) throw new Error('the OpenClaw resolver worker changed shape; update piSkillWorkerJs');
+  if (!base.includes(OPENCLAW_REBUILD) || !base.includes(OPENCLAW_COMMIT_ACK)) throw new Error('the OpenClaw resolver worker changed shape; update piSkillWorkerJs');
   return base
     .replace('// Managed by gbrain setup openclaw (gbrain-skill-resolver worker thread)', '// Managed by gbrain setup pi (gbrain-skill-resolver worker thread)')
-    .replace(OPENCLAW_REBUILD, "harness: 'pi' }, { home })")
-    .replace(OPENCLAW_COMMIT, "const ack = () => parentPort.postMessage({ type: 'committed', id: m.id });\n    if (p && loaded.lib) loaded.lib.commitSessionAsync(home, p.key, p.delta).then(ack, ack); else ack();\n    return;");
+    .replace(OPENCLAW_REBUILD, "harness: 'pi' }, { home })");
 }
 
 export function piSkillLoaderJs(c: PiLoaderConstants): string {

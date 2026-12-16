@@ -32,7 +32,7 @@ import { mountOAuth, mountOAuthConsent, mountOwnerLoginLinks } from './serve-htt
 import { createRequireAdmin, mountAdminApi, mountAdminLogin } from './serve-http-admin-api.ts';
 import { loadAdminSessions, type AdminSessions } from './serve-http-admin-session.ts';
 import { mountSpa } from './serve-http-spa.ts';
-import { mountMcp } from './serve-http-mcp.ts';
+import { mountMcp, type ScopedGrantStore, type RelayAuditSink } from './serve-http-mcp.ts';
 import { createWebhookLimiters, mountWebhooks } from './serve-http-webhooks.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations, type Operation } from '../core/operations.ts';
@@ -54,6 +54,7 @@ import { isUndefinedColumnError } from '../core/utils.ts';
 import { registerCleanup } from '../core/process-cleanup.ts';
 import { VERSION } from '../version.ts';
 import { NoticeLedger } from '../core/notice-ledger.ts';
+import { createSessionAdvisoryDedup, type SessionAdvisoryDedup } from '../core/persistence/page-advisories.ts';
 import { createReadinessCache, type ReadinessCache } from '../core/readiness.ts';
 import { withLocalScope } from '../core/engine-scope-store.ts';
 
@@ -411,6 +412,8 @@ interface ServeHttpOptions {
   printAdminToken?: boolean;
   /** A status-only serve's bound listener: recovery swaps its handler to this app instead of binding (serve-http-listen.ts). */
   adoptServer?: AdoptableServer;
+  /** Optional GBRAIN_HOME override for loopback /admin/api/usage/* sidecar reads (tests/isolated instances). */
+  usageGbrainHome?: string; scopedGrants?: ScopedGrantStore; relayAudit?: RelayAuditSink;
 }
 
 /**
@@ -471,6 +474,7 @@ export async function embeddingWidthStartupWarning(engine: BrainEngine): Promise
 export interface ServeHttpContext {
   engine: BrainEngine;
   noticeLedger?: NoticeLedger; // A6: notice dedupe/coaching budget keyed by principal + session (HTTP is stateless)
+  advisoryDedup?: SessionAdvisoryDedup;
   readinessCache?: ReadinessCache; // A7/F1/F2: probed readiness (60 s, single-flight) for initialize tails and gbrain://capabilities
   config: GBrainConfig | (Partial<GBrainConfig> & { engine: 'pglite' });
   sql: SqlQuery;
@@ -504,6 +508,7 @@ export interface ServeHttpContext {
   metricsCounters: MetricsCounters;
   sseClients: Set<express.Response>;
   broadcastEvent: (event: Record<string, unknown>) => void;
+  usageGbrainHome?: string; scopedGrants?: ScopedGrantStore; relayAudit?: RelayAuditSink;
 }
 
 /**
@@ -823,13 +828,14 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   const requireAdmin = createRequireAdmin(adminSessions, adminCookie);
   const { ingestRateLimiter, githubWebhookLimiter } = createWebhookLimiters();
   const ctx: ServeHttpContext = {
-    noticeLedger: new NoticeLedger(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
+    noticeLedger: new NoticeLedger(), advisoryDedup: createSessionAdvisoryDedup(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase, ...(options.scopedGrants ? { scopedGrants: options.scopedGrants } : {}), ...(options.relayAudit ? { relayAudit: options.relayAudit } : {}),
     issuerUrl, mcpResourceUrl, resourceMetadataUrl, oauthProvider, resourceVerifier,
     bootstrapHash, adminSessions, adminCookie,
     magicLinkNonces: new Map<string, number>(),
     consumedNonces: new Set<string>(),
     requireAdmin, adminLimits, ccRateLimiter, ingestRateLimiter, githubWebhookLimiter,
     metricsCounters, sseClients, broadcastEvent,
+    usageGbrainHome: options.usageGbrainHome,
   };
 
   mountOAuth(app, ctx);
@@ -925,11 +931,13 @@ ${bootstrapFromEnv
     // #6858 ask 6: on-commit sync of this host's managed checkouts while `sync.on_commit` is on (serve-head-watcher.ts).
     const { startServeHeadWatcher } = await import('../core/serve-head-watcher.ts');
     const headWatcher = startServeHeadWatcher(engine, { log: (line) => console.error(line), resident: 'serve-http' });
+    const stopDelegatedSync = (timeoutMs?: number) => import('../core/serve-sync-runner.ts').then(m => m.shutdownDelegatedSync(timeoutMs));
     const deregisterEngineCleanup = registerCleanup('pglite-engine-disconnect', async () => {
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();
-      await engine.disconnect();
+      await stopDelegatedSync(1_000);
+      await options.relayAudit?.close().catch(() => {}); await engine.disconnect();
     });
     try {
       await waitForHttpServerLifecycle(httpServer);
@@ -937,6 +945,7 @@ ${bootstrapFromEnv
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();
+      await stopDelegatedSync(); await options.relayAudit?.close().catch(() => {});
       // Close the IPC listener + reap the socket file on orderly shutdown
       // (abnormal termination goes through the registered cleanup above).
       ipcBinding.close();

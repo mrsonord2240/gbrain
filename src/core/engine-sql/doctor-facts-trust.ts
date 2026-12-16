@@ -9,16 +9,15 @@
  */
 import { CONNECTOR_KIND_LIST_SQL } from '../persistence/connector-kinds.ts';
 import { renderFragment, sqlFragment, trustedSql } from './fragment.ts';
+import type { BrainEngine } from '../engine.ts';
 import type { EngineRawRead } from './cli-reads-ops.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 
 /**
  * The members of this file. Each replaced a statement doctor ran through its deadline-bound executeRaw, so
  * src/core/statement-deadline.ts keeps that bound on them (BOUNDED_TYPED_READS).
  */
-export const DOCTOR_FACTS_TRUST_MEMBERS: readonly string[] = [
-  'countConversationPipelinePages', 'listPersistentWriterContention', 'countRowTrustTiers',
-  'countLegacyUnknownBySource', 'listTrustColumns', 'listTrustClaimTargets', 'countClaimLiftedRows',
-];
+export { DOCTOR_FACTS_TRUST_MEMBERS } from './doctor-facts-trust-members.ts';
 
 /** A timestamp column as an engine returns it: a Date, or the text a driver without a timestamp codec gives. */
 type Stamp = Date | string;
@@ -30,8 +29,10 @@ const COUNT_CONVERSATION_PIPELINE_PAGES_SQL = `SELECT count(*)::int AS n FROM pa
       WHERE deleted_at IS NULL AND type = ANY($1::text[]) AND NOT (slug LIKE ANY($2::text[]))`;
 
 /** Live pages of the conversation-pipeline `types` whose slug matches none of the `slugPatterns` (LIKE patterns). */
-export async function countConversationPipelinePages(raw: EngineRawRead, types: readonly string[], slugPatterns: readonly string[]): Promise<number> {
-  const [row] = await raw<{ n: number }>(COUNT_CONVERSATION_PIPELINE_PAGES_SQL, [types, slugPatterns]);
+export async function countConversationPipelinePages(raw: EngineRawRead | Pick<BrainEngine, 'executeRaw' | 'capabilities'>, types: readonly string[], slugPatterns: readonly string[]): Promise<number> {
+  if (typeof raw !== 'function') requireLegacyPart5Sql(raw, 'countConversationPipelinePages');
+  const query: EngineRawRead = typeof raw === 'function' ? raw : raw.executeRaw.bind(raw);
+  const [row] = await query<{ n: number }>(COUNT_CONVERSATION_PIPELINE_PAGES_SQL, [types, slugPatterns]);
   return Number(row?.n ?? 0);
 }
 
@@ -83,16 +84,18 @@ export interface LegacyUnknownRow { source_id: string; n: number }
 const NO_CEILING = Number.MAX_SAFE_INTEGER;
 
 const COUNT_LEGACY_UNKNOWN_BY_SOURCE_SQL = `SELECT source_id, sum(n)::bigint AS n FROM (
-       SELECT p.source_id, count(*) AS n FROM pages p WHERE p.trust_tier = 'unknown' AND p.deleted_at IS NULL AND p.id <= $1::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
-       UNION ALL SELECT f.source_id, count(*) FROM facts f WHERE f.trust_tier = 'unknown' AND f.id <= $2::bigint AND ($5::text[] IS NULL OR f.source_id = ANY($5::text[])) GROUP BY 1
-       UNION ALL SELECT p.source_id, count(*) FROM takes t JOIN pages p ON p.id = t.page_id WHERE t.trust_tier = 'unknown' AND t.id <= $3::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
-       UNION ALL SELECT p.source_id, count(*) FROM timeline_entries te JOIN pages p ON p.id = te.page_id WHERE te.trust_tier = 'unknown' AND te.id <= $4::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
+       SELECT p.source_id, count(*) AS n FROM pages p WHERE p.trust_tier = 'unknown' AND (p.write_origin IS NULL OR (COALESCE(p.write_origin->>'channel', '') <> 'trust_relower' AND NOT (p.write_origin ? 'owner_decision') AND NOT (p.write_origin ? 'input_lowered'))) AND p.deleted_at IS NULL AND p.id <= $1::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
+       UNION ALL SELECT f.source_id, count(*) FROM facts f WHERE f.trust_tier = 'unknown' AND (f.write_origin IS NULL OR (COALESCE(f.write_origin->>'channel', '') <> 'trust_relower' AND NOT (f.write_origin ? 'owner_decision') AND NOT (f.write_origin ? 'input_lowered'))) AND f.id <= $2::bigint AND ($5::text[] IS NULL OR f.source_id = ANY($5::text[])) GROUP BY 1
+       UNION ALL SELECT p.source_id, count(*) FROM takes t JOIN pages p ON p.id = t.page_id WHERE t.trust_tier = 'unknown' AND (t.write_origin IS NULL OR (COALESCE(t.write_origin->>'channel', '') <> 'trust_relower' AND NOT (t.write_origin ? 'owner_decision') AND NOT (t.write_origin ? 'input_lowered'))) AND t.id <= $3::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
+       UNION ALL SELECT p.source_id, count(*) FROM timeline_entries te JOIN pages p ON p.id = te.page_id WHERE te.trust_tier = 'unknown' AND (te.write_origin IS NULL OR (COALESCE(te.write_origin->>'channel', '') <> 'trust_relower' AND NOT (te.write_origin ? 'owner_decision') AND NOT (te.write_origin ? 'input_lowered'))) AND te.id <= $4::bigint AND ($5::text[] IS NULL OR p.source_id = ANY($5::text[])) GROUP BY 1
      ) u GROUP BY source_id`;
 
 /** Per source, the legacy rows (id at or below the table's ceiling; every row without ceilings) still at `unknown`, across live pages, facts, takes and timeline entries; only `sourceIds` when given. */
-export async function countLegacyUnknownBySource(raw: EngineRawRead, ceilings: LegacyIdCeilings, sourceIds?: readonly string[]): Promise<LegacyUnknownRow[]> {
+export async function countLegacyUnknownBySource(raw: EngineRawRead | Pick<BrainEngine, 'executeRaw' | 'capabilities'>, ceilings: LegacyIdCeilings, sourceIds?: readonly string[]): Promise<LegacyUnknownRow[]> {
+  if (typeof raw !== 'function') requireLegacyPart5Sql(raw, 'countLegacyUnknownBySource');
+  const query: EngineRawRead = typeof raw === 'function' ? raw : raw.executeRaw.bind(raw);
   const ceiling = (table: 'pages' | 'facts' | 'takes' | 'timeline_entries'): number => (ceilings ? Math.trunc(ceilings[table] ?? 0) : NO_CEILING);
-  const rows = await raw<{ source_id: string; n: number | string }>(COUNT_LEGACY_UNKNOWN_BY_SOURCE_SQL,
+  const rows = await query<{ source_id: string; n: number | string }>(COUNT_LEGACY_UNKNOWN_BY_SOURCE_SQL,
     [ceiling('pages'), ceiling('facts'), ceiling('takes'), ceiling('timeline_entries'), sourceIds ? [...sourceIds] : null]);
   return rows.map((row) => ({ source_id: row.source_id, n: Number(row.n) }));
 }
@@ -137,13 +140,13 @@ export async function listTrustClaimTargets(raw: EngineRawRead, mode: TrustClaim
 export type ClaimLiftTable = 'pages' | 'facts' | 'takes' | 'timeline_entries';
 
 const CLAIM_LIFTED_SQL = {
-  pages: "SELECT count(*) AS n FROM pages WHERE write_origin->>'channel' = 'trust_claim'",
-  facts: "SELECT count(*) AS n FROM facts WHERE write_origin->>'channel' = 'trust_claim'",
-  takes: "SELECT count(*) AS n FROM takes WHERE write_origin->>'channel' = 'trust_claim'",
-  timeline_entries: "SELECT count(*) AS n FROM timeline_entries WHERE write_origin->>'channel' = 'trust_claim'",
+  pages: "SELECT count(*) AS n FROM pages WHERE write_origin->>'channel' IN ('trust_claim', 'trust_backfill', 'trust_relower') AND write_origin->'owner_decision' IS NULL",
+  facts: "SELECT count(*) AS n FROM facts WHERE write_origin->>'channel' IN ('trust_claim', 'trust_backfill', 'trust_relower') AND write_origin->'owner_decision' IS NULL",
+  takes: "SELECT count(*) AS n FROM takes WHERE write_origin->>'channel' IN ('trust_claim', 'trust_backfill', 'trust_relower') AND write_origin->'owner_decision' IS NULL",
+  timeline_entries: "SELECT count(*) AS n FROM timeline_entries WHERE write_origin->>'channel' IN ('trust_claim', 'trust_backfill', 'trust_relower') AND write_origin->'owner_decision' IS NULL",
 } as const;
 
-/** Rows of `table` whose write origin names a source claim (`trust_claim`), whatever their source. */
+/** Rows of `table` eligible for relower (`trust_claim`, `trust_backfill`, or `trust_relower` with no `owner_decision`), whatever their source. */
 export async function countClaimLiftedRows(raw: EngineRawRead, table: ClaimLiftTable): Promise<number> {
   const [row] = await raw<{ n: number | string }>(CLAIM_LIFTED_SQL[table]);
   return Number(row?.n ?? 0);

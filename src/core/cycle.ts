@@ -1818,14 +1818,14 @@ async function runPhasePurge(engine: BrainEngine, dryRun: boolean): Promise<Phas
         details: { dry_run: true, purged_sources_count: 0, purged_pages_count: 0, purged_orphan_clones_count: 0 },
       };
     }
-    const [{ purgeExpiredSources }, { purgeDeletedPagesCoordinated, purgePhaseNote, purgePhaseStatus }, { readPurgeRetentionHours }, { readHeldConcepts }, { isAvailable }] = await Promise.all([import('./destructive-guard.ts'), import('./persistence/purge-deleted.ts'), import('./sync-reconcile.ts'), import('./persistence/concept-rebuild.ts'), import('./ai/gateway.ts')]);
+    const [{ purgeExpiredSources }, { purgeDeletedPagesForCycle, purgePhaseNote, purgePhaseStatus }, { readPurgeRetentionHours }, { readHeldConcepts }, { isAvailable }] = await Promise.all([import('./destructive-guard.ts'), import('./persistence/purge-deleted.ts'), import('./sync-reconcile.ts'), import('./persistence/concept-rebuild.ts'), import('./ai/gateway.ts')]);
     // gbrain#4115: {purged, blocked} — a RESTRICT-FK-held source (revoked
     // oauth_client, v64) is reported and skipped instead of aborting the sweep.
     const purgeResult = await purgeExpiredSources(engine);
     const purgedSources = purgeResult.purged;
     const retentionHours = await readPurgeRetentionHours(engine); // #7130: purge.retention_hours (default 72, never less)
     // #5405: coordinated on managed brains; #7130: `automatic` keeps managed sync tombstones with no live twin.
-    const purgedPages = await purgeDeletedPagesCoordinated(engine, retentionHours, { automatic: true });
+    const purgedPages = await purgeDeletedPagesForCycle(engine, retentionHours);
     const purgedClones = await purgeOrphanClones(retentionHours);
     const rebuild = await readHeldConcepts(engine, isAvailable('chat')); // #9653: kept for the next concept synthesis
     // #6770: request-log rows past cycle.purge.mcp_request_log_retention_days (default 90d; logic in mcp-request-log-retention.ts).
@@ -1937,7 +1937,7 @@ export async function runCycle(
   // #6696 (A5): every cycle phase is background work, even under an operator's command.
   const report = await withAdmissionOrigin('background', () => runCycleUnscoped(engine, opts));
   if (!engine || report.status === 'skipped' || opts.dryRun) return report;
-  const notices = await (await import('./persistence/capacity-snapshot.ts')).capacityNotices(engine, { throttle: false }).catch(() => []);
+  const notices = await (await import('./persistence/capacity-snapshot.ts')).capacityNotices(engine, { throttle: false, muted: (await import('./notice-ledger.ts')).mutedNoticeCodes() }).catch(() => []);
   return notices.length ? { ...report, notices } : report;
 }
 

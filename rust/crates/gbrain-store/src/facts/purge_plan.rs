@@ -13,7 +13,7 @@
 
 use super::embedding::{cosine_distance, parse_vector, to_halfvec};
 use super::purge_probe::{ProbeCell, for_each_table_row, table_rows};
-use super::{fact_normalize, invalid, source_rows};
+use super::{invalid, source_rows};
 use crate::Store;
 use crate::cli_reads::pg_text::{jsonb_text, pg_lower};
 use crate::error::Result;
@@ -26,6 +26,7 @@ use crate::page_body::purge_scan::{generation_carries, page_is_segmented, stagin
 use crate::pages::{PageRecord, all_pages, read_page, read_page_by_id, versions_of};
 use crate::raw_files::raw_records_of;
 use crate::timeline::TimelineRecord;
+use crate::trust::fingerprint::WithdrawalMatcher;
 use crate::wanted_links;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -314,7 +315,7 @@ impl PurgeProbeArgs {
                         if out.len() >= cap {
                             return Ok(out);
                         }
-                        if self.hit(&[("data", Some(jsonb_text(&row.data)))])? {
+                        if self.hit(&[("data", Some(row.data.pg_text()))])? {
                             // A record written before the store kept `raw_data.id` cannot be named.
                             out.push(ProbeHit {
                                 item: row.id.map(|id| {
@@ -419,7 +420,7 @@ impl Store {
         let mut n = 0;
         for page in source_pages(&*read, &q.source_id)? {
             for v in versions_of(&*read, page.id)? {
-                let frontmatter = jsonb_text(&Value::Object(v.frontmatter.clone()));
+                let frontmatter = v.frontmatter.pg_text();
                 let inline = lower_has(v.compiled_truth.as_deref(), &[claim])
                     || lower_has(Some(v.timeline.as_deref().unwrap_or("")), &[claim])
                     || lower_has(Some(&v.title), &[claim])
@@ -585,10 +586,11 @@ impl Store {
         for claim in &q.claims {
             no_nul("listDerivationClaimForms", &[("claims", claim)])?;
         }
+        let matcher = WithdrawalMatcher::load(&*self.read()?)?;
         let forms: BTreeSet<String> = q
             .claims
             .iter()
-            .map(|claim| derivation_fold(&fact_normalize(claim)))
+            .map(|claim| derivation_fold(&matcher.normalize(claim)))
             .filter(|form| !form.is_empty())
             .collect();
         Ok(forms.into_iter().collect())
@@ -650,7 +652,8 @@ impl Store {
         )?;
         let target = to_halfvec(&parse_vector(&q.embedding)?, None)?;
         let read = self.read()?;
-        let claim = fact_normalize(&q.claim);
+        let matcher = WithdrawalMatcher::load(&*read)?;
+        let claim = matcher.normalize(&q.claim);
         let mut ranked: Vec<(f64, u64, bool)> = Vec::new();
         for row in source_rows(&*read, &q.source_id)? {
             let Some(vector) = row.embedding.as_deref() else {
@@ -669,7 +672,7 @@ impl Store {
             ranked.push((
                 cosine_distance(vector, &target),
                 row.id,
-                fact_normalize(&row.fact).contains(&claim),
+                matcher.normalize(&row.fact).contains(&claim),
             ));
         }
         // Ascending, NaN after every number (Postgres orders NaN last); equal distances by id.

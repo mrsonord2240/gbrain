@@ -79,9 +79,9 @@ export const READER_ALIASES: Readonly<Record<string, string>> = { repos: 'source
  * exact tokens.
  */
 export const OWN_EQUALS_PARSERS: ReadonlySet<string> = new Set([
-  'append', 'auth local-writer', 'eval longmemeval', 'git', 'google attachments', 'migrate embeddings', 'repair', 'retrieval-upgrade', 'schema add-type', 'skillpack remove',
+  'append', 'auth local-writer', 'creds set', 'creds status', 'eval longmemeval', 'git', 'google attachments', 'migrate embeddings', 'repair', 'retrieval-upgrade', 'schema add-type', 'skillpack remove',
   'sources connect', 'sources inspect', 'sources reconcile', 'sources reset-upstream', 'sources writer',
-  'takes add', 'takes remove', 'takes resolve', 'takes supersede', 'takes update',
+  'takes add', 'takes remove', 'takes resolve', 'takes supersede', 'takes update', 'usage',
 ]);
 
 /**
@@ -102,6 +102,33 @@ export const COMMAND_SWITCHES: Readonly<Record<string, readonly string[]>> = {
 /** Value flags of a command with no curated help that every path reads as `--flag <value>` (migrate-engine.ts parseArgs, migrate-graduation.ts flagValue and routesToGraduation); their `=` form splits. */
 export const COMMAND_VALUES: Readonly<Record<string, readonly string[]>> = {
   migrate: ['--to', '--url'],
+  relay: [
+    '--host', '--port', '--db-path', '--socket', '--secret-path', '--allowed-host', '--harness',
+    '--tls-cert', '--tls-key', '--release-sha', '--ghome-dir', '--resolved-path', '--triage-inbox-dir',
+    '--openclaw-bin', '--poll-ms', '--reconcile-ms', '--device', '--child', '--role', '--ttl-days',
+    '--token-id', '--age-band', '--channels', '--blocked-channels', '--blocked-keywords', '--daily-limit',
+    '--key-path', '--out', '--version', '--ttl-hours', '--min-duration', '--file', '--queue-id',
+    '--op-id', '--action', '--decision', '--resolved-at', '--undoable-until', '--parent-note',
+    '--principal', '--label', '--auth', '--pubkey', '--require-route', '--allowed-tailnet-node-id',
+    '--allowed-tailnet-tag', '--bind-target', '--bind-session', '--isolation', '--trust-tier',
+    '--scopes', '--allowed-targets', '--allowed-harnesses', '--max-concurrent-sessions',
+    '--max-lanes', '--taint', '--out-token-file', '--out-key-file', '--grant-id',
+    '--surface', '--v2-db-path', '--core', '--token-file', '--session-id', '--target', '--driver',
+    '--prompt', '--text', '--title', '--lane', '--repo-handle', '--branch', '--rel-subdir',
+    '--approval-policy', '--mcp-passthrough-profile', '--idempotency-key', '--wait-ms', '--mode',
+    '--expected-epoch', '--approval-id', '--expected-sha256', '--note', '--after-seq', '--from',
+    '--limit', '--kinds', '--view', '--status', '--cursor', '--to', '--destination-harness',
+    '--destination-driver', '--strategy', '--artifact-ref', '--part', '--reason', '--ttl-seconds',
+    '--core-url', '--key-file', '--secret-file', '--target-id', '--config', '--description',
+    '--worker-socket', '--worker-secret-path', '--audience', '--codex-schema-hash',
+    '--opencode-v2-url', '--opencode-v2-username', '--opencode-v2-password-file',
+    '--hermes-gateway-url', '--hermes-gateway-token-file',
+    '--openclaw-gateway-url', '--openclaw-gateway-token-file', '--openclaw-device-key-file',
+    '--webhook-allow-cidr', '--tailnet-whois-socket', '--out-secret-file', '--allow-cidr',
+    '--events', '--url', '--webhook-id', '--delivery-id', '--push-remote', '--path',
+    '--x25519-pubkey', '--expected-audience', '--mailbox-retention-hours',
+    '--allowed-thread-prefix', '--retention-seconds', '--route-id', '--thread-id', '--message-id', '--before',
+  ],
 };
 
 /**
@@ -135,7 +162,7 @@ export async function splitFlagEquals(command: string, args: readonly string[]):
   if (!args.some(a => /^-[^=\s]*=/.test(a))) return { args: [...args] };
   const legal = CLI_FLAG_REGISTRY[command];
   const keyed = READER_ALIASES[command] ?? command;
-  const sub = command === 'sync' && args[0] !== 'unblock' && args[0] !== 'trigger' && args.includes('--status') ? 'status' : command === 'forget' && args.includes('--purge') ? '--purge' : args[0];
+  const sub = command === 'sync' && args[0] !== 'unblock' && args[0] !== 'trigger' && args.includes('--status') ? 'status' : command === 'forget' && args.includes('--purge') ? '--purge' : command === 'extract' && args.includes('--stale') ? '--stale' : args[0];
   const readers = [...EQUALS_READERS[keyed] ?? [], ...EQUALS_READERS[`${keyed} ${sub}`] ?? []];
   let types: Map<string, string> | undefined;
   const out: string[] = [];

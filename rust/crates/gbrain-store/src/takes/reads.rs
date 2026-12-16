@@ -23,7 +23,7 @@
 use super::*;
 use crate::cli_reads::pg_text::jsonb_value;
 use crate::env::{civil_from_days, days_from_civil};
-use crate::facts::{PrivacyPolicy, fact_fingerprint, read_fact};
+use crate::facts::{PrivacyPolicy, read_fact};
 use crate::timeline::parse_date;
 use crate::timeline_queries::timestamptz_text;
 
@@ -249,6 +249,7 @@ impl Store {
                 consolidated.insert(into);
             }
         }
+        let matcher = crate::trust::fingerprint::WithdrawalMatcher::load(&*read)?;
         let mut pages = PageCache::new(&*read);
         let mut out = Vec::new();
         for take in all_takes(&*read)? {
@@ -259,7 +260,7 @@ impl Store {
                 continue;
             }
             let named = i64::try_from(take.id).is_ok_and(|id| consolidated.contains(&id));
-            let echoed = fact_fingerprint(&take.claim) == input.fact_hash
+            let echoed = matcher.current(&take.claim) == input.fact_hash
                 && (input.subject == "*" || page.slug == input.subject);
             if named || echoed {
                 out.push((take.id, take.page_id));
@@ -393,8 +394,9 @@ impl Store {
     }
 
     /// `readTakeTrustRef(id)`: `{ id, source_id, claim, trust_tier, write_origin, active,
-    /// quarantined }` of the take, its page's source and whether that page's frontmatter holds the
-    /// quarantine key; null for an unknown id.
+    /// quarantined, needs_rederive }` of the take, its page's source, whether that page's frontmatter
+    /// holds the quarantine key and whether a `needs_rederive` mark hides the take (its own or its
+    /// page's, as `rederiveHiddenSql('takes', ..)`); null for an unknown id.
     pub fn read_take_trust_ref(&self, id: i64) -> Result<Option<Value>> {
         let Ok(id) = u64::try_from(id) else {
             return Ok(None);
@@ -414,6 +416,7 @@ impl Store {
             "write_origin": take.trust.write_origin.as_ref().map(jsonb_value),
             "active": take.active,
             "quarantined": page.frontmatter.contains_key(QUARANTINE_KEY),
+            "needs_rederive": crate::generations::take_hidden_by_rederive(&*read, take.id, take.page_id)?,
         })))
     }
 
@@ -678,7 +681,7 @@ impl Store {
             outcome
                 .as_ref()
                 .and_then(|o| o.get(key))
-                .and_then(crate::cli_reads::entities::arrow_text)
+                .and_then(crate::jsonb::arrow_text)
         };
         Ok(crate::persistence::all_requests(&*read)?
             .into_iter()

@@ -249,7 +249,8 @@ impl Brain {
         })
     }
 
-    /// `listReferrerTargetSources`: `{ slug, sources }`: the sources holding a live page with the slug.
+    /// `listReferrerTargetSources`: `{ slug, sources, excludePrivate }`: the sources holding a live page with the slug
+    /// that the page policy shows.
     #[napi]
     pub fn list_referrer_target_sources<'env>(
         &self,
@@ -339,6 +340,30 @@ impl Brain {
     #[napi]
     pub fn count_search_vector_rows<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
         self.run(env, move |s| s.count_search_vector_rows())
+    }
+
+    /// `searchVectorBackfillBatch(target, cursor, end)`: one SQL-compatible keyword keyset batch.
+    #[napi]
+    pub fn search_vector_backfill_batch<'env>(
+        &self,
+        env: &'env Env,
+        target: String,
+        cursor: i64,
+        end: i64,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let cursor = u64::try_from(cursor).map_err(|_| {
+                gbrain_store::StoreError::invalid(
+                    "searchVectorBackfillBatch cursor must not be negative",
+                )
+            })?;
+            let end = u64::try_from(end).map_err(|_| {
+                gbrain_store::StoreError::invalid(
+                    "searchVectorBackfillBatch end must not be negative",
+                )
+            })?;
+            s.search_vector_backfill_batch(&target, cursor, end)
+        })
     }
 
     /// `countPendingProjectionPages`: `{ scope, relevance }`: `{ total, could_affect, capped,

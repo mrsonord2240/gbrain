@@ -650,6 +650,81 @@ fn attempts_forms_read_the_tried_paid_and_no_subject_memos() {
 }
 
 #[test]
+fn an_authored_link_gained_after_the_attempt_rearms_a_memoized_miss() {
+    let b = brain("doctor-authored-rearm");
+    for slug in ["conv/a", "conv/b", "conv/c", "conv/d"] {
+        page(&b, "default", slug, "note", json!({}));
+    }
+    page(&b, "default", "ent/x", "person", json!({}));
+    let conv = |b: &Brain, slug: &str| {
+        fact(
+            b,
+            "default",
+            json!({ "fact": slug, "source": CONVERSATION, "source_markdown_slug": slug }),
+        )
+    };
+    let ids = ["conv/a", "conv/b", "conv/c", "conv/d"].map(|slug| conv(&b, slug));
+    b.clock.advance(1);
+    // `ambiguous` is memoized: only an authored link re-arms it (#10588).
+    for id in ids {
+        attempt(
+            &b,
+            id,
+            "conversation_unresolved",
+            Some("ambiguous"),
+            Some("mention"),
+            None,
+        );
+    }
+    let tried = || -> u64 {
+        let q = unlinked(json!({
+            "sourceIds": ["default"], "sourceId": "default", "auditSources": [TERMINAL], "windowPerSource": 100,
+            "fix": "relink", "hasAttempts": true, "rearmedReasons": REARMED,
+        }));
+        let rows = b.count_unlinked_facts_by_origin(&q).unwrap();
+        rows.iter().find(|r| r["origin"] == "conversation").unwrap()["conversation_tried"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(tried(), 4);
+    b.clock.advance(1);
+    let link = |from: &str, to: &str, extra: Value| {
+        let mut options = json!({});
+        for (k, v) in extra.as_object().unwrap() {
+            options[k] = v.clone();
+        }
+        b.add_link(from, to, &args::<AddLinkOptions>(options))
+            .unwrap();
+    };
+    // A link that leaves the page with a source that is not authored leaves the miss memoized.
+    link("conv/a", "ent/x", json!({ "linkSource": "inferred" }));
+    assert_eq!(tried(), 4);
+    // An authored link leaving the page re-arms its rows.
+    link("conv/b", "ent/x", json!({ "linkSource": "markdown" }));
+    assert_eq!(tried(), 3);
+    // So does a frontmatter link the page is the origin of.
+    link(
+        "ent/x",
+        "conv/c",
+        json!({ "linkSource": "frontmatter", "originSlug": "conv/c", "originField": "mentions" }),
+    );
+    assert_eq!(tried(), 2);
+    // A link made no later than the attempt does not: the attempt is re-recorded after it.
+    b.clock.advance(1);
+    for id in ids {
+        attempt(
+            &b,
+            id,
+            "conversation_unresolved",
+            Some("ambiguous"),
+            Some("mention"),
+            None,
+        );
+    }
+    assert_eq!(tried(), 4);
+}
+
+#[test]
 fn embedding_coverage_counts_missing_stale_and_partial_rows() {
     let b = brain("doctor-coverage");
     source(&b, "other", json!({}));
@@ -808,4 +883,63 @@ fn embedding_coverage_leaves_out_a_claim_withdrawn_after_it_was_saved() {
     b.insert_fact_withdrawal("default", "world", "x", "*", None)
         .unwrap();
     assert_eq!(cov(), 2);
+}
+
+/// The backfill's withdrawal check is forget's rule (`withdrawalCoversRowSql`): a scope-page (`memory/scope`) claim its
+/// scope-page withdrawal covers, and a claim on an unbacked name key a withdrawal under another subject covers, leave the
+/// stale count; a member-page claim leaves it only for its own page's withdrawal.
+#[test]
+fn stale_embeddings_leave_out_a_claim_forget_covers_on_the_scope_page_or_an_unbacked_name_key() {
+    let b = brain("doctor-stale-withdrawal-reach");
+    let stale = || {
+        b.count_stale_fact_embeddings(&CoverageQuery {
+            source_id: Some("default".into()),
+            model: "m1".into(),
+            dims: 1536.0,
+        })
+        .unwrap()["count"]
+            .as_u64()
+            .unwrap()
+    };
+    let world = |fact_text: &str, extra: Value| {
+        let mut input = json!({ "fact": fact_text, "visibility": "world" });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fact(&b, "default", input)
+    };
+    world("scope", json!({ "source_markdown_slug": "memory/scope" }));
+    world(
+        "scope other",
+        json!({ "source_markdown_slug": "memory/scope" }),
+    );
+    world("ghost", json!({ "entity_slug": "ghost-example" }));
+    world(
+        "member",
+        json!({ "source_markdown_slug": "memory/members/alice-example" }),
+    );
+    assert_eq!(stale(), 4);
+    for (claim, subject) in [
+        ("scope", "memory/scope"),
+        ("scope other", "people/bob-example"),
+        ("ghost", "people/someone-else-example"),
+        ("member", "*"),
+        ("member", "memory/scope"),
+    ] {
+        b.insert_fact_withdrawal("default", "world", claim, subject, None)
+            .unwrap();
+    }
+    // the scope claim and the unbacked name key leave; the scope claim forgotten about another subject and the member
+    // claim (not its own page) stay
+    assert_eq!(stale(), 2);
+    b.insert_fact_withdrawal(
+        "default",
+        "world",
+        "member",
+        "memory/members/alice-example",
+        None,
+    )
+    .unwrap();
+    assert_eq!(stale(), 1);
 }

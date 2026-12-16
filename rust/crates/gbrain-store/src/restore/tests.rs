@@ -1227,6 +1227,29 @@ fn a_restore_gives_the_store_a_fresh_brain_id_that_open_accepts() {
 }
 
 #[test]
+fn a_restore_roundtrip_classifies_and_keeps_people_promotion_receipts() {
+    let (store, dir) = on_disk("people-promotion-receipt");
+    let receipt = json!({
+        "id": "promotion", "source_id": "default", "source_incarnation": "inc",
+        "candidate_id": "candidate", "digest": "digest", "mode": "create",
+        "target_slug": "people/example", "plan": {}
+    });
+    assert!(store.insert_people_promotion_receipt(&receipt).unwrap());
+    assert!(store.restore_census(&[]).unwrap().unclassified.is_empty());
+    store.restore_quarantine(&default_only()).unwrap();
+    store.close();
+
+    let reopened = Store::open_dir(&dir, Default::default()).unwrap();
+    assert_eq!(
+        reopened
+            .read_people_promotion_receipt(&json!({ "id": "promotion" }))
+            .unwrap()["candidate_id"],
+        "candidate"
+    );
+    reopened.close();
+}
+
+#[test]
 fn a_crash_between_the_record_and_format_leaves_a_pair_open_repairs() {
     let (store, dir) = on_disk("crash");
     let old_format = format_file(&dir);
@@ -1503,5 +1526,42 @@ fn keyed_lookup_entries_are_classified_and_another_family_still_refuses() {
     assert_eq!(
         store.restore_census(&[]).unwrap().unclassified,
         ["tag 0x7e"]
+    );
+}
+
+/// A brain that keeps keyed lookups (`~k`) and a guest mark (`~g`, `guest_marks.rs`) refuses restore by name: the
+/// keyed family is classified, the guest-mark family is not, so the escape tag still refuses as `tag 0x7e`.
+#[test]
+fn a_keyed_brain_holding_a_guest_mark_still_refuses_restore_by_name() {
+    let store = store();
+    let input: PageInput = serde_json::from_value(serde_json::json!({
+        "type": "note", "title": "Alpha", "compiled_truth": "red apple",
+    }))
+    .unwrap();
+    let opts: PutPageOptions =
+        serde_json::from_value(serde_json::json!({"sourceId": "default"})).unwrap();
+    store.put_page("notes/a", &input, &opts).unwrap();
+    assert_eq!(
+        store.restore_census(&[]).unwrap().unclassified,
+        Vec::<String>::new(),
+        "a keyed brain alone restores"
+    );
+    let mark: crate::guest_marks::GuestMarkInsert = serde_json::from_value(serde_json::json!({
+        "sourceId": "default", "slug": "notes/a", "audienceMember": "alice-example", "groupSlug": "team-a",
+        "senderLabel": "Agent One", "writerKind": "oauth_client", "writerId": "broker-a",
+        "requestId": "00000000-0000-4000-8000-000000000001",
+    }))
+    .unwrap();
+    store.insert_guest_mark(&mark).unwrap();
+    assert_eq!(
+        store.restore_census(&[]).unwrap().unclassified,
+        ["tag 0x7e"]
+    );
+    assert_eq!(
+        store
+            .restore_quarantine(&default_only())
+            .unwrap_err()
+            .message,
+        "unclassified_state: 1 (tag 0x7e)"
     );
 }

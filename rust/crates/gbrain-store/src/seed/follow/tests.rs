@@ -6,17 +6,32 @@ use crate::Store;
 use crate::error::{INVALID_ARGUMENT, INVALID_STATE};
 use crate::pages::ReadScope;
 use crate::seed::{DigestInput, KeyInput, SeedRow, UNSUPPORTED, plan};
-use crate::test_support::store;
+use crate::test_support::store as test_store;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+mod allow_rules;
 mod batch;
 mod displace;
 mod evidence;
 mod fences;
 mod owner_only;
+mod promotions;
 mod stream;
 mod swaps;
+
+fn configured_native_store() -> Store {
+    let store = test_store();
+    store
+        .configure_seed_fingerprint_context(SEED, "native-v1")
+        .unwrap();
+    store
+}
+
+/// Follow imports require an explicit source fingerprint context.
+fn store() -> Store {
+    configured_native_store()
+}
 
 const SEED: &str = "seed-1";
 const REV: &str = "11111111-1111-4111-8111-111111111111";
@@ -74,7 +89,7 @@ fn config_row(key: &str, value: &str) -> SeedRow {
 
 /// A store the seed owns, holding the config keys `a` and `b` (sorts 01 and 02, generation 0).
 fn seeded_config() -> Store {
-    let s = store();
+    let s = configured_native_store();
     let r = s
         .import_relation_with_digests(
             SEED,
@@ -91,7 +106,7 @@ fn seeded_config() -> Store {
 
 #[test]
 fn an_empty_interval_digests_to_sha256_of_nothing() {
-    let s = store();
+    let s = configured_native_store();
     s.import_relation(SEED, "config", vec![]).unwrap();
     let d = s.relation_digest(SEED, "config", None, None).unwrap();
     assert_eq!(d.rows, 0);
@@ -104,7 +119,7 @@ fn an_empty_interval_digests_to_sha256_of_nothing() {
 
 #[test]
 fn the_interval_digest_matches_the_vector_the_typescript_side_pins() {
-    let s = store();
+    let s = configured_native_store();
     let r = s
         .import_relation_with_digests(
             SEED,
@@ -169,7 +184,7 @@ fn relation_digest_refuses_a_foreign_seed_an_unseeded_store_and_an_unknown_relat
     assert_eq!(err.code, INVALID_STATE);
     let err = s.relation_digest(SEED, "nope", None, None).unwrap_err();
     assert_eq!(err.code, INVALID_ARGUMENT);
-    let err = store()
+    let err = test_store()
         .relation_digest(SEED, "config", None, None)
         .unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
@@ -177,7 +192,7 @@ fn relation_digest_refuses_a_foreign_seed_an_unseeded_store_and_an_unknown_relat
 
 #[test]
 fn the_stored_seed_id_is_the_seed_that_owns_the_store_and_none_for_an_unseeded_one() {
-    assert_eq!(store().stored_seed_id().unwrap(), None);
+    assert_eq!(test_store().stored_seed_id().unwrap(), None);
     assert_eq!(
         seeded_config().stored_seed_id().unwrap().as_deref(),
         Some(SEED)
@@ -186,10 +201,12 @@ fn the_stored_seed_id_is_the_seed_that_owns_the_store_and_none_for_an_unseeded_o
 
 #[test]
 fn fact_fingerprints_give_the_normalized_and_the_raw_text_hash() {
-    let both = super::fact_fingerprints(&[
-        "Hello,  World.".to_owned(),
-        "Alice Founded  Acme".to_owned(),
-    ]);
+    let both = test_store()
+        .fact_fingerprints(&[
+            "Hello,  World.".to_owned(),
+            "Alice Founded  Acme".to_owned(),
+        ])
+        .unwrap();
     assert_eq!(both.len(), 2);
     // v1 only lowercases and collapses white space: punctuation stays.
     assert_eq!(both[0].fingerprint_v1, sha256_hex("hello, world."));
@@ -197,14 +214,14 @@ fn fact_fingerprints_give_the_normalized_and_the_raw_text_hash() {
     assert_ne!(both[0].fingerprint, both[0].fingerprint_v1);
     assert_eq!(both[1].fingerprint, sha256_hex("alice founded acme"));
     assert_eq!(both[1].fingerprint, both[1].fingerprint_v1);
-    assert!(super::fact_fingerprints(&[]).is_empty());
+    assert!(test_store().fact_fingerprints(&[]).unwrap().is_empty());
 }
 
 // ---- importing with digests ------------------------------------------------------------------
 
 #[test]
 fn import_with_digests_stores_an_entry_per_row_stored_skipped_and_dropped() {
-    let s = store();
+    let s = configured_native_store();
     // owner_only_marks drops the rows of a table the store has no mark for.
     let rows = || {
         vec![
@@ -228,7 +245,7 @@ fn import_with_digests_stores_an_entry_per_row_stored_skipped_and_dropped() {
 
 #[test]
 fn import_without_digests_stores_no_entry() {
-    let s = store();
+    let s = configured_native_store();
     s.import_relation(SEED, "config", vec![config_row("a", "1")])
         .unwrap();
     assert_eq!(digest_of(&s, "config"), (0, sha256_hex("")));
@@ -236,7 +253,7 @@ fn import_without_digests_stores_no_entry() {
 
 #[test]
 fn a_digest_list_that_does_not_align_with_the_rows_stores_nothing() {
-    let s = store();
+    let s = configured_native_store();
     let err = s
         .import_relation_with_digests(
             SEED,
@@ -352,7 +369,7 @@ fn replace_refuses_a_foreign_seed_and_a_store_no_seed_owns() {
         .replace_interval("seed-2", "config", 1, None, None, &[], &[])
         .unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
-    let fresh = store();
+    let fresh = test_store();
     let err = fresh
         .replace_relation_rows(SEED, "config", 1, &[], &[], &[])
         .unwrap_err();
@@ -398,7 +415,7 @@ fn replace_checks_its_arguments_before_it_writes() {
 
 #[test]
 fn deleting_a_row_of_a_relation_the_store_cannot_remove_is_unsupported() {
-    let s = store();
+    let s = configured_native_store();
     let default = row(&[
         ("id", "wiki"),
         ("name", "Wiki"),
@@ -511,7 +528,7 @@ fn link_row(id: &str, from: &str, to: &str) -> SeedRow {
 
 /// Two pages (7 and 9) with a chunk, a tag and a link each way round, every row with a digest.
 fn linked_pages() -> Store {
-    let s = store();
+    let s = configured_native_store();
     let import = |relation: &str, rows: Vec<SeedRow>, base: u8| {
         let digests: Vec<DigestInput> = (0..rows.len() as u8).map(|n| dig(base + n)).collect();
         s.import_relation_with_digests(SEED, relation, rows, &digests)
@@ -605,6 +622,47 @@ fn a_deleted_page_takes_its_chunks_links_tags_and_their_entries() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_deleted_page_takes_its_chronicle_ledger_rows_and_their_entries() {
+    let s = linked_pages();
+    let ledger = |page: &str, hash: &str| {
+        row(&[
+            ("source_id", "default"),
+            ("page_id", page),
+            ("content_hash", hash),
+            ("extractor_version", "2"),
+            ("slug", "people/alice-example"),
+            ("state", "pending"),
+            ("trigger", "backfill"),
+            ("decided_at", "2026-03-01 00:00:00+00"),
+            ("updated_at", "2026-03-01 00:00:00+00"),
+        ])
+    };
+    s.import_relation_with_digests(
+        SEED,
+        "chronicle_page_state",
+        vec![ledger("7", "abc123"), ledger("9", "def456")],
+        &[dig(1), dig(2)],
+    )
+    .unwrap();
+    assert_eq!(entries(&s, "chronicle_page_state"), 2);
+    s.replace_relation_rows(SEED, "pages", 1, &[key(1, &[("id", "7")])], &[], &[])
+        .unwrap();
+    // Page 7's ledger row goes with it, as ON DELETE CASCADE removes it; page 9's stays.
+    assert_eq!(entries(&s, "chronicle_page_state"), 1);
+    let read = |page: i64, hash: &str| {
+        s.read_chronicle_row(&crate::chronicle_state::ChronicleRowKey {
+            source_id: "default".into(),
+            page_id: page,
+            content_hash: hash.into(),
+            extractor_version: 2,
+        })
+        .unwrap()
+    };
+    assert!(read(7, "abc123").is_none());
+    assert!(read(9, "def456").is_some());
 }
 
 #[test]
@@ -1148,6 +1206,44 @@ fn fixtures() -> Vec<(&'static str, Vec<SeedRow>)> {
             ])],
         ),
         (
+            "guest_sources",
+            vec![row(&[
+                ("source_id", "default"),
+                ("writers", "{oauth_client:broker-a}"),
+                ("trust_ceiling", "external_untrusted"),
+                ("created_at", "2026-01-02 03:04:05+00"),
+            ])],
+        ),
+        (
+            "guest_marks",
+            vec![row(&[
+                ("page_id", "7"),
+                ("source_id", "default"),
+                ("slug_at_write", "people/alice-example"),
+                ("audience_member", "alice-example"),
+                ("group_slug", "team-a"),
+                ("sender_label", "Agent One"),
+                ("saved_at", "2026-01-02 03:04:05+00"),
+                ("writer_kind", "oauth_client"),
+                ("writer_id", "broker-a"),
+                ("request_id", "00000000-0000-4000-8000-000000000001"),
+                ("created_at", "2026-01-02 03:04:05+00"),
+            ])],
+        ),
+        (
+            "guest_promotions",
+            vec![row(&[
+                ("id", "5"),
+                ("guest_page_id", "7"),
+                ("target_source_id", "default"),
+                ("target_slug", "people/alice-kept"),
+                ("promoted_by_kind", "cli"),
+                ("promoted_by_id", "local"),
+                ("promoted_at", "2026-01-03 03:04:05+00"),
+                ("request_id", "00000000-0000-4000-8000-000000000002"),
+            ])],
+        ),
+        (
             "page_versions",
             vec![row(&[
                 ("id", "31"),
@@ -1256,6 +1352,30 @@ fn fixtures() -> Vec<(&'static str, Vec<SeedRow>)> {
                 ("created_at", "2026-07-01 00:00:00+00"),
                 ("updated_at", "2026-07-02 00:00:00+00"),
             ])],
+        ),
+        (
+            "trust_allow_rules",
+            vec![
+                row(&[
+                    ("id", "91"),
+                    ("source_id", "default"),
+                    ("uri_prefix", "https://feeds.example.com/"),
+                    ("reason_family", "standing_instruction"),
+                    ("created_by", "local_cli:owner"),
+                    ("created_at", "2026-07-01 00:00:00+00"),
+                    ("reason", "fixture"),
+                ]),
+                row(&[
+                    ("id", "92"),
+                    ("source_id", "default"),
+                    ("uri_prefix", "https://feeds.example.com/"),
+                    ("reason_family", "standing_instruction"),
+                    ("created_by", "local_cli:owner"),
+                    ("created_at", "2026-06-01 00:00:00+00"),
+                    ("removed_at", "2026-06-02 00:00:00+00"),
+                    ("removed_by", "local_cli:owner"),
+                ]),
+            ],
         ),
         (
             "wanted_links",
@@ -1560,6 +1680,24 @@ fn fixtures() -> Vec<(&'static str, Vec<SeedRow>)> {
             }],
         ),
         (
+            "chronicle_page_state",
+            vec![row(&[
+                ("source_id", "default"),
+                ("page_id", "7"),
+                ("content_hash", "abc123"),
+                ("extractor_version", "2"),
+                ("slug", "people/alice-example"),
+                ("state", "extracted"),
+                ("trigger", "auto"),
+                ("attempts", "1"),
+                ("event_slugs", "{events/a-example}"),
+                ("event_hashes", "{h1}"),
+                ("cost_attempts", "{1}"),
+                ("decided_at", "2026-03-01 00:00:00+00"),
+                ("updated_at", "2026-03-01 00:00:01+00"),
+            ])],
+        ),
+        (
             "entity_identities",
             vec![row(&[
                 ("id", "4"),
@@ -1701,7 +1839,7 @@ fn deleting_a_relations_rows_leaves_the_store_as_it_was_before_they_were_importe
     let all = fixtures();
     for (n, (relation, rows)) in all.iter().enumerate() {
         let spec = relations.iter().find(|r| r.relation == *relation).unwrap();
-        let s = store();
+        let s = configured_native_store();
         for (earlier, earlier_rows) in &all[..n] {
             import_with_digests(&s, earlier, earlier_rows);
         }
@@ -1770,7 +1908,7 @@ fn entry_sorts(entries: &[crate::seed::EntryInfo]) -> Vec<String> {
 
 #[test]
 fn entries_come_in_sort_order_within_the_half_open_interval_and_stop_at_the_limit() {
-    let s = store();
+    let s = configured_native_store();
     // Imported out of order, with sort keys of different lengths: 01, 0100, 02, 0200ff.
     let sorts = ["0200ff", "01", "02", "0100"];
     let digests: Vec<DigestInput> = sorts
@@ -1854,7 +1992,7 @@ fn entries_refuse_a_limit_outside_1_to_5000_a_bad_bound_a_foreign_seed_and_an_un
         .relation_entries("seed-2", "config", None, None, 10)
         .unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
-    let err = store()
+    let err = test_store()
         .relation_entries(SEED, "config", None, None, 10)
         .unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
@@ -1906,7 +2044,7 @@ fn the_relations_the_check_covers_are_exactly_the_ones_whose_import_raises_a_cou
     let all = fixtures();
     let counted = super::allocators::counted_relations();
     for (n, (relation, rows)) in all.iter().enumerate() {
-        let s = store();
+        let s = configured_native_store();
         for (earlier, earlier_rows) in &all[..n] {
             import_with_digests(&s, earlier, earlier_rows);
         }
@@ -1978,7 +2116,7 @@ fn the_check_reports_the_next_id_as_text_and_passes_an_empty_table() {
 
 #[test]
 fn a_jobs_sequence_reports_the_next_id_not_the_last_one() {
-    let s = store();
+    let s = configured_native_store();
     let all = fixtures();
     for (relation, rows) in &all {
         import_with_digests(&s, relation, rows);
@@ -2013,7 +2151,9 @@ fn the_check_refuses_an_unknown_relation_a_bad_id_a_foreign_seed_and_an_unseeded
     }
     let err = s.allocator_check("seed-2", &maxima(&[])).unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
-    let err = store().allocator_check(SEED, &maxima(&[])).unwrap_err();
+    let err = test_store()
+        .allocator_check(SEED, &maxima(&[]))
+        .unwrap_err();
     assert_eq!(err.code, INVALID_STATE);
     let err = s.allocator_check("", &maxima(&[])).unwrap_err();
     assert_eq!(err.code, INVALID_ARGUMENT);
@@ -2040,6 +2180,132 @@ fn the_check_reads_only() {
     assert_eq!(sequences(&s), counters);
 }
 
+// ---- allocatorAdvance ------------------------------------------------------------------------
+
+fn counter_of(s: &Store, relation: &str) -> String {
+    check_of(s, relation, None).counter
+}
+
+#[test]
+fn advance_raises_a_meta_counter_and_a_seq_counter_to_the_floor_plus_one() {
+    let s = linked_pages();
+    assert_eq!(counter_of(&s, "pages"), "10");
+    assert_eq!(counter_of(&s, "mcp_spend_log"), "1");
+    let report = s
+        .allocator_advance(
+            SEED,
+            &maxima(&[("pages", Some("500")), ("mcp_spend_log", Some("70"))]),
+        )
+        .unwrap();
+    let find = |relation: &str| report.iter().find(|c| c.relation == relation).unwrap();
+    assert_eq!(find("pages").counter, "501");
+    assert_eq!(find("pages").primary_max.as_deref(), Some("500"));
+    assert_eq!(find("mcp_spend_log").counter, "71");
+    assert!(report.iter().all(|c| c.ok));
+    // The counters really moved, and the store hands out the next id from them.
+    assert_eq!(counter_of(&s, "pages"), "501");
+    assert_eq!(counter_of(&s, "mcp_spend_log"), "71");
+    assert_eq!(
+        crate::jobs::read_seq(&*s.read().unwrap(), "mcp_spend_log").unwrap(),
+        70
+    );
+    // A floor equal to the counter's last handed-out id raises it by one.
+    s.allocator_advance(SEED, &maxima(&[("pages", Some("501"))]))
+        .unwrap();
+    assert_eq!(counter_of(&s, "pages"), "502");
+    // Every counted relation reports ok against its own floor.
+    let all: Vec<(&str, Option<&str>)> = super::allocators::counted_relations()
+        .into_iter()
+        .map(|r| (r, Some("9000")))
+        .collect();
+    let report = s.allocator_advance(SEED, &maxima(&all)).unwrap();
+    assert!(report.iter().all(|c| c.ok && c.counter == "9001"));
+}
+
+#[test]
+fn advance_never_lowers_a_counter_and_leaves_a_none_floor_alone() {
+    let s = linked_pages();
+    s.allocator_advance(SEED, &maxima(&[("mcp_spend_log", Some("70"))]))
+        .unwrap();
+    let before = sequences(&s);
+    let report = s
+        .allocator_advance(
+            SEED,
+            &maxima(&[
+                ("pages", Some("3")),
+                ("mcp_spend_log", Some("5")),
+                ("links", None),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(sequences(&s), before);
+    assert_eq!(counter_of(&s, "pages"), "10");
+    assert_eq!(counter_of(&s, "mcp_spend_log"), "71");
+    assert!(report.iter().all(|c| c.ok));
+    // A floor just below the counter's last id also leaves it; an empty map changes nothing.
+    s.allocator_advance(SEED, &maxima(&[("pages", Some("9"))]))
+        .unwrap();
+    s.allocator_advance(SEED, &maxima(&[])).unwrap();
+    assert_eq!(sequences(&s), before);
+}
+
+#[test]
+fn advance_refuses_what_the_check_refuses_and_changes_nothing() {
+    let s = linked_pages();
+    let before = sequences(&s);
+    let snap = snapshot(&s);
+    for bad in [
+        maxima(&[("pages", Some("500")), ("nope", Some("1"))]),
+        maxima(&[("pages", Some("500")), ("links", Some("abc"))]),
+        maxima(&[("pages", Some("500")), ("links", Some("-1"))]),
+        maxima(&[
+            ("pages", Some("500")),
+            ("links", Some("18446744073709551616")),
+        ]),
+        // A floor the counters cannot hold.
+        maxima(&[
+            ("pages", Some("500")),
+            ("links", Some("18446744073709551615")),
+        ]),
+        maxima(&[
+            ("pages", Some("500")),
+            ("mcp_spend_log", Some("9223372036854775808")),
+        ]),
+    ] {
+        let err = s.allocator_advance(SEED, &bad).unwrap_err();
+        assert_eq!(err.code, INVALID_ARGUMENT, "{bad:?}");
+        assert_eq!(sequences(&s), before, "{bad:?}");
+    }
+    let err = s.allocator_advance("seed-2", &maxima(&[])).unwrap_err();
+    assert_eq!(err.code, INVALID_STATE);
+    let err = test_store()
+        .allocator_advance(SEED, &maxima(&[("pages", Some("5"))]))
+        .unwrap_err();
+    assert_eq!(err.code, INVALID_STATE);
+    let err = s.allocator_advance("", &maxima(&[])).unwrap_err();
+    assert_eq!(err.code, INVALID_ARGUMENT);
+    assert_eq!(sequences(&s), before);
+    assert_eq!(snapshot(&s), snap);
+    // A relation with no counter may be named: nothing to raise.
+    s.allocator_advance(SEED, &maxima(&[("tags", Some("5"))]))
+        .unwrap();
+    assert_eq!(sequences(&s), before);
+}
+
+#[test]
+fn advance_twice_gives_the_same_result() {
+    let s = linked_pages();
+    let floors = maxima(&[("pages", Some("500")), ("mcp_spend_log", Some("70"))]);
+    let first = s.allocator_advance(SEED, &floors).unwrap();
+    let counters = sequences(&s);
+    let snap = snapshot(&s);
+    let second = s.allocator_advance(SEED, &floors).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(sequences(&s), counters);
+    assert_eq!(snapshot(&s), snap);
+    assert_eq!(second, s.allocator_check(SEED, &floors).unwrap());
+}
+
 #[test]
 fn a_follow_upsert_of_a_row_above_the_counter_raises_the_counter_past_it() {
     let relations = plan().relations;
@@ -2051,7 +2317,7 @@ fn a_follow_upsert_of_a_row_above_the_counter_raises_the_counter_past_it() {
         let rows = &all[n].1;
         let spec = relations.iter().find(|r| r.relation == relation).unwrap();
         let fresh_world = || {
-            let s = store();
+            let s = configured_native_store();
             for (earlier, earlier_rows) in &all[..n] {
                 import_with_digests(&s, earlier, earlier_rows);
             }
@@ -2122,4 +2388,35 @@ fn a_chunk_the_store_drops_still_moves_the_counter_past_its_id() {
         .unwrap();
     assert_eq!(r.dropped, 1);
     assert!(check_of(&s, "content_chunks", Some("950")).ok);
+}
+
+/// `guest_marks.page_id` and `guest_promotions.guest_page_id` reference `pages(id) ON DELETE CASCADE`
+/// (src/core/guests/schema.ts): the primary's page delete takes both rows, so the store's follow of it takes their
+/// digest entries too, as it does a tag's or a chunk's; else the interval digests still count rows the primary lost.
+#[test]
+fn a_deleted_page_takes_its_guest_mark_and_promotion_entries() {
+    let s = linked_pages();
+    let all = fixtures();
+    for relation in ["guest_sources", "guest_marks", "guest_promotions"] {
+        let rows = &all.iter().find(|(r, _)| *r == relation).unwrap().1;
+        import_with_digests(&s, relation, rows);
+    }
+    assert_eq!(entries(&s, "guest_marks"), 1);
+    assert_eq!(entries(&s, "guest_promotions"), 1);
+    let r = s
+        .replace_relation_rows(SEED, "pages", 1, &[key(1, &[("id", "7")])], &[], &[])
+        .unwrap();
+    assert_eq!((r.upserted, r.deleted), (0, 1));
+    assert!(!crate::guest_promotions::page_promoted(&*s.read().unwrap(), 7).unwrap());
+    // The primary holds no mark and no promotion now: the store's intervals must digest to empty too.
+    assert_eq!(
+        entries(&s, "guest_marks"),
+        0,
+        "guest_marks entry left after its page went"
+    );
+    assert_eq!(
+        entries(&s, "guest_promotions"),
+        0,
+        "guest_promotions entry left after its page went"
+    );
 }

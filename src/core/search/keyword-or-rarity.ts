@@ -42,17 +42,33 @@ export const RARE_TERM_CHUNK_CAP = 400;
  * empty query matches no row, but the scan visited every chunk (about 55 ms per stopword on a 3,200-chunk PGLite).
  */
 export function rareTermPagesSql(ftsLang: string): string {
+  // chunk-visibility-ok: the LATERAL page probe applies deleted_at, rederiveHiddenSql and chunkVisibleFilter to every candidate chunk before LIMIT.
   return `SELECT u.term, m.chunks, COALESCE(m.page_ids, '{}') AS page_ids
     FROM unnest($1::text[]) WITH ORDINALITY AS u(term, ord)
     CROSS JOIN LATERAL (SELECT websearch_to_tsquery('${ftsLang}', u.term) AS q) t
     CROSS JOIN LATERAL (SELECT count(*)::int AS chunks, array_agg(DISTINCT x.page_id) AS page_ids FROM (
-      SELECT cc.page_id FROM content_chunks cc JOIN pages p ON p.id = cc.page_id
-      WHERE numnode(t.q) > 0 AND cc.search_vector @@ t.q AND cc.modality = 'text' AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')} AND ${chunkVisibleFilter('p', 'cc')}
+      SELECT cc.page_id FROM (
+        SELECT cc.page_id, cc.body_generation FROM content_chunks cc
+        WHERE numnode(t.q) > 0 AND cc.search_vector @@ t.q AND cc.modality = 'text'
+        OFFSET 0
+      ) cc
+      CROSS JOIN LATERAL (
+        SELECT p.id FROM pages p
+        WHERE p.id = cc.page_id AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')} AND ${chunkVisibleFilter('p', 'cc')}
+        LIMIT 1
+      ) p
       LIMIT $2::int + 1) x) m
     ORDER BY u.ord`;
 }
 
 export interface RareTermPages { term: string; chunks: number | string; page_ids: unknown[] }
+
+/** Rare-term candidates eligible for the rarity probe, or null when rarity ranking does not apply. */
+export function rareTermsToRead(query: string, offset: number, common: ReadonlySet<string>): string[] | null {
+  const terms = orFallbackTokens(query);
+  if (terms.length < 2 || terms.length > RARITY_MAX_KEYWORD_TERMS || offset > 0) return null;
+  return terms.filter(t => !common.has(t));
+}
 
 export async function rankOrFallbackByRarity<R>(args: {
   query: string;
@@ -85,4 +101,35 @@ export async function rankOrFallbackByRarity<R>(args: {
     .sort((a, b) => b.w - a.w || a.i - b.i)
     .slice(0, args.limit)
     .map(e => e.row);
+}
+
+/** Strict keyword hits strictly below this threshold allow bounded rare-term tail admission into the reranker pool (GST-6233). */
+export const RARE_LEX_STRICT_THRESHOLD = 5;
+
+/** Maximum rare-term lexical candidates admitted into reserved tail slots of the reranker input pool (GST-6233). */
+export const RARE_LEX_MAX_CANDIDATES = 6;
+
+/**
+ * Select bounded `keyword_relaxed` candidates (already ordered by
+ * `rankOrFallbackByRarity`) for reserved tail slots of the reranker input
+ * pool without voting in RRF (preserving #3617's LongMemEval guard).
+ */
+export function selectRareLexRerankCandidates<R extends { slug: string; source_id?: string; keyword_relaxed?: boolean }>(args: {
+  relaxedCandidates: readonly R[];
+  existingPageKeys: ReadonlySet<string>;
+  maxCandidates?: number;
+}): R[] {
+  const cap = Math.max(0, args.maxCandidates ?? RARE_LEX_MAX_CANDIDATES);
+  if (cap === 0 || args.relaxedCandidates.length === 0) return [];
+  const picked: R[] = [];
+  const seen = new Set(args.existingPageKeys);
+  for (const row of args.relaxedCandidates) {
+    if (picked.length >= cap) break;
+    if (row.keyword_relaxed !== true) continue;
+    const key = `${row.source_id ?? 'default'}:${row.slug}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(row);
+  }
+  return picked;
 }

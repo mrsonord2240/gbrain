@@ -31,8 +31,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::facts::PrivacyPolicy;
+use crate::link_queries::{RefreshContext, relationship_refresh};
 
 mod link_read;
+pub mod phantom_merge;
 use link_read::EdgeRules;
 pub use link_read::{During, EdgeTemporal, FromType, Keep, LinkPage, RelationshipKeep};
 
@@ -100,6 +102,7 @@ impl LinkRecord {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AddLinkOptions {
+    pub refresh: RefreshContext,
     pub context: Option<String>,
     pub link_type: Option<String>,
     pub link_source: Option<String>,
@@ -133,6 +136,7 @@ pub struct LinkBatchInput {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RemoveLinkOptions {
+    pub refresh: RefreshContext,
     #[serde(deserialize_with = "double_option")]
     pub link_type: Option<Option<String>>,
     #[serde(deserialize_with = "double_option")]
@@ -150,6 +154,9 @@ pub struct LinkScope {
     pub exclude_private: Option<PrivacyPolicy>,
     pub temporal: Option<EdgeTemporal>,
     pub page: Option<LinkPage>,
+    /// `getLinks` only, the engine migration's copy: a page a `needs_rederive` mark hides still answers
+    /// its links (and as an origin); soft-deleted pages stay out.
+    pub include_rederive_hidden: Option<bool>,
 }
 
 /// `TraverseGraphOpts`.
@@ -306,7 +313,7 @@ fn read_link(read: &dyn KvRead, from: u64, id: u64) -> Result<Option<LinkRecord>
 }
 
 /// The link that holds a unique key, if any.
-fn link_at(read: &dyn KvRead, from: u64, unique: &[u8]) -> Result<Option<LinkRecord>> {
+pub(crate) fn link_at(read: &dyn KvRead, from: u64, unique: &[u8]) -> Result<Option<LinkRecord>> {
     match read.get(unique)? {
         Some(bytes) => {
             let id = keys::be8(&bytes).ok_or_else(|| corrupt("link unique"))?;
@@ -399,6 +406,8 @@ struct PageHead {
 /// A read's page cache, keyed by page id.
 struct Heads<'a> {
     read: &'a dyn KvRead,
+    /// A marked page still has a head (`includeRederiveHidden`).
+    include_marked: bool,
     cache: HashMap<u64, Option<Rc<PageHead>>>,
 }
 
@@ -406,8 +415,14 @@ impl<'a> Heads<'a> {
     fn new(read: &'a dyn KvRead) -> Self {
         Self {
             read,
+            include_marked: false,
             cache: HashMap::new(),
         }
+    }
+
+    fn including_marked(mut self, on: bool) -> Self {
+        self.include_marked = on;
+        self
     }
 
     fn get(&mut self, id: u64) -> Result<Option<Rc<PageHead>>> {
@@ -415,7 +430,7 @@ impl<'a> Heads<'a> {
             return Ok(head.clone());
         }
         let head = match self.read.get(&keys::page_id(id))? {
-            Some(key) if !page_marked(self.read, id)? => {
+            Some(key) if self.include_marked || !page_marked(self.read, id)? => {
                 get_json::<PageHead>(self.read, &key)?.map(Rc::new)
             }
             _ => None,
@@ -507,7 +522,10 @@ fn link_row(heads: &mut Heads, link: &LinkRecord, from: &PageHead, to: &PageHead
 }
 
 /// One BFS walk (`bfsWalkCtes`): `(page id, depth)` in visit order, uncapped by the row cap.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parameters mirror the TypeScript function or SQL statement this ports"
+)]
 fn bfs_walk(
     read: &dyn KvRead,
     heads: &mut Heads,
@@ -658,14 +676,26 @@ impl Store {
             if let Some(mut existing) = link_at(&*tx, from_page.id, &record.unique_key())? {
                 existing.context = record.context;
                 existing.origin_field = record.origin_field;
-                return put_json(
+                put_json(
                     tx,
                     &keys::link(existing.from_page_id, existing.id),
                     &existing,
+                )?;
+                return relationship_refresh::refresh(
+                    tx,
+                    [relationship_refresh::key(&existing)],
+                    &options.refresh,
+                    self.env.now_micros(),
                 );
             }
             record.id = next_id(tx, NEXT_LINK_ID)?;
-            put_link(tx, &record)
+            put_link(tx, &record)?;
+            relationship_refresh::refresh(
+                tx,
+                [relationship_refresh::key(&record)],
+                &options.refresh,
+                self.env.now_micros(),
+            )
         })
     }
 
@@ -673,6 +703,15 @@ impl Store {
     /// link (or to an earlier row) change nothing. Returns the number of links inserted. One bad
     /// row fails the whole batch.
     pub fn add_links_batch(&self, links: &[LinkBatchInput]) -> Result<u64> {
+        self.add_links_batch_with_refresh(links, &RefreshContext::default())
+    }
+
+    /// Per-call semantics, with evidence and state in the same transaction.
+    pub fn add_links_batch_with_refresh(
+        &self,
+        links: &[LinkBatchInput],
+        ctx: &RefreshContext,
+    ) -> Result<u64> {
         let text = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         for link in links {
             no_nul(
@@ -704,6 +743,7 @@ impl Store {
         self.write(|tx| {
             let now = self.env.now_micros();
             let mut inserted = 0u64;
+            let mut touched = Vec::new();
             for link in links {
                 let source = |v: &Option<String>| text(v).unwrap_or_else(|| DEFAULT_SOURCE.into());
                 let (Some(from), Some(to)) = (&link.from_slug, &link.to_slug) else {
@@ -741,8 +781,10 @@ impl Store {
                 }
                 record.id = next_id(tx, NEXT_LINK_ID)?;
                 put_link(tx, &record)?;
+                touched.push(relationship_refresh::key(&record));
                 inserted += 1;
             }
+            relationship_refresh::refresh(tx, touched, ctx, now)?;
             Ok(inserted)
         })
     }
@@ -770,6 +812,7 @@ impl Store {
                 return Ok(0);
             };
             let mut removed = 0u64;
+            let mut touched = Vec::new();
             for link in out_links(&*tx, from_page.id)? {
                 let type_ok = match &options.link_type {
                     None => true,
@@ -781,10 +824,12 @@ impl Store {
                     Some(wanted) => *wanted == link.link_source,
                 };
                 if link.to_page_id == to_page.id && type_ok && source_ok {
+                    touched.push(relationship_refresh::key(&link));
                     delete_link(tx, &link)?;
                     removed += 1;
                 }
             }
+            relationship_refresh::refresh(tx, touched, &options.refresh, self.env.now_micros())?;
             Ok(removed)
         })
     }
@@ -835,7 +880,8 @@ impl Store {
             Scope::Many(_) => (&scope, &scope),
             _ => (&scope, &Scope::All),
         };
-        let mut heads = Heads::new(&*read);
+        let mut heads = Heads::new(&*read)
+            .including_marked(outgoing && options.include_rederive_hidden == Some(true));
         let mut rows: Vec<(u64, Value)> = Vec::new();
         for page in near_scope.pages(&*read, slug)? {
             if page.deleted_at_us.is_some() || pinned.is_some_and(|s| s != page.source_id) {

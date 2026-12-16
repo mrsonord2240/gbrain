@@ -19,13 +19,14 @@
 //! zone, and the `to_char` microsecond text of `expired_at`.
 
 use super::extractor_classify::withdrawn;
-use super::{FactRecord, fact_fingerprint, source_rows};
+use super::{FactRecord, source_rows};
 use crate::Store;
 use crate::cli_reads::pg_text::timestamptz_text;
 use crate::env::iso;
 use crate::error::Result;
 use crate::links::no_nul;
 use crate::pages::read_page;
+use crate::trust::fingerprint::WithdrawalMatcher;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,7 +107,7 @@ impl Store {
                 json!({
                     "id": f.id, "entity_slug": f.entity_slug, "fact": f.fact, "row_num": f.row_num,
                     "source_markdown_slug": f.source_markdown_slug,
-                    "valid_from": timestamptz_text(f.valid_from_us),
+                    "valid_from": f.valid_from().map(timestamptz_text),
                     "valid_until_day": f.valid_until_us.map(|u| iso(u)[..10].to_string()),
                 })
             })
@@ -137,13 +138,14 @@ impl Store {
                             && g.claim_metric.as_ref() == Some(metric)
                             && g.claim_unit == f.claim_unit
                             && g.claim_period == f.claim_period
+                            && g.valid_from().is_some()
                             && g.valid_from_us == f.valid_from_us
                     })
                     .map(|g| g.id)
                     .collect();
                 out.push(json!({
                     "source_id": source, "id": f.id, "entity_slug": entity, "take_id": take,
-                    "valid_from": timestamptz_text(f.valid_from_us),
+                    "valid_from": f.valid_from().map(timestamptz_text),
                     "partners": if partners.is_empty() { Value::Null } else { json!(partners) },
                 }));
             }
@@ -189,6 +191,7 @@ impl Store {
     pub fn list_ontology_fact_candidates(&self, a: &SourcesArgs) -> Result<Vec<Value>> {
         let sources = by_source(self, "listOntologyFactCandidates", &a.source_ids)?;
         let read = self.read()?;
+        let matcher = WithdrawalMatcher::load(&*read)?;
         let mut out: Vec<(u64, Value)> = Vec::new();
         for (_, rows) in &sources {
             for f in rows {
@@ -217,7 +220,7 @@ impl Store {
                         "dimension": dimension, "source": f.source,
                         "page": f.source_markdown_slug, "row_num": f.row_num,
                         "expired_at": f.expired_at_us.map(iso),
-                        "withdrawn": withdrawn(&*read, f)?,
+                        "withdrawn": withdrawn(&*read, &matcher, f)?,
                         "consolidated": f.consolidated_into.is_some(),
                         "duplicate": duplicate,
                     }),
@@ -232,6 +235,7 @@ impl Store {
     /// `created_at`, id).
     pub fn list_duplicate_fact_rows(&self, a: &DuplicateRowsArgs) -> Result<Vec<Value>> {
         let now = self.env.now_micros();
+        let matcher = WithdrawalMatcher::load(&*self.read()?)?;
         let mut out = Vec::new();
         for (_, rows) in by_source(self, "listDuplicateFactRows", &a.source_ids)? {
             // The partition (visibility, speaker, fingerprint) of each candidate row.
@@ -250,7 +254,7 @@ impl Store {
                 let key = (
                     f.visibility.clone(),
                     f.attributed_to.clone().unwrap_or_default(),
-                    fact_fingerprint(&f.fact),
+                    matcher.current(&f.fact),
                 );
                 groups.entry(key).or_default().push((f, fenced));
             }

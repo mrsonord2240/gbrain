@@ -39,6 +39,8 @@ import type { BrainEngine } from '../core/engine.ts';
 import { VERB_NAMES } from '../core/verbs.ts';
 import { isMcpSurface, type McpSurface } from '../core/mcp-surface-names.ts';
 export { isMcpSurface, type McpSurface };
+import { FORMER_STARTER_AGENT_PACK_OPS, isToolPackName, packForOp, packOps, TOOL_PACK_NAMES, TOOL_PACKS, type ToolPackName, type ToolPackSpec } from './packs.ts';
+export { FORMER_STARTER_AGENT_PACK_OPS, isToolPackName, packForOp, packOps, TOOL_PACK_NAMES, TOOL_PACKS, type ToolPackName, type ToolPackSpec };
 import { opError } from '../core/ops/contract.ts';
 import { BRAIN_TOOL_ALLOWLIST } from '../core/minions/tools/brain-tool-allowlist.ts';
 import { flagValues } from '../core/direct-pool-profile.ts';
@@ -119,22 +121,12 @@ export const STARTER_OPS: ReadonlySet<string> = new Set([
   // capture, so subagents do not gain a new write tool).
   'edit_page',
   'get_write_request', 'list_write_requests', 'cancel_write_request',
-  'list_skills', 'get_skill', 'list_brain_skillpack', 'get_skill_asset',
-  'join_brain', 'sync_brain_skills', 'leave_brain', 'put_skill', 'delete_skill',
   // The dismissal for the coaching notices starter sessions receive (onboarding, features).
   'mute_notice',
   // GBRA-219: the per-conversation memory switch rides next to remember.
   'memory_conversation_mode',
-  // Agent platform H1: "what's at risk at home" is a daily-driver read (a direct literal, so subagents gain nothing).
-  'household_due',
-  // Three-features PR 1: what needs the user this week at home and on their teams (a direct literal, so subagents gain nothing).
-  'at_risk',
   // Agent platform C2: the user's correction saves a standing rule and fixes the fact (a direct literal, so subagents gain nothing).
   'correct',
-  // Value ledger (GST-4183): read one action back by action_id or request_id, the reconciliation step after a lost response (read-only, a direct literal).
-  'get_action',
-  // Three-features PR 3b (decision F): ask the agent policy before an outside action, and record it after (direct literals, so subagents gain nothing).
-  'policy_check', 'log_action',
   // GST-4628: deterministic zero-LLM entity conflict and timeline views join starter (direct literals, so subagents gain nothing).
   'find_conflicts', 'entity_timeline',
 ]);
@@ -158,8 +150,6 @@ export const ALWAYS_INCLUDED_STARTER_OPS: ReadonlySet<string> = new Set([
   // evicting it as a zero-usage newcomer.
   'capture',
   'get_write_request', 'list_write_requests', 'cancel_write_request',
-  'list_skills', 'get_skill', 'list_brain_skillpack', 'get_skill_asset',
-  'join_brain', 'sync_brain_skills', 'leave_brain', 'put_skill', 'delete_skill',
 ]);
 
 /**
@@ -265,29 +255,124 @@ export function resolveStdioSurface(
   return { ...resolveSurfaceWithSource(flag, config), invalidEnv: env };
 }
 
-export function filterOpsForSurface<T extends OperationMeta>(ops: T[], surface: McpSurface): T[] {
+export interface GrantedCompatAuth {
+  scopes?: readonly string[];
+  allowedOperations?: readonly string[] | null;
+  surface?: string | null;
+  surfaceSetBy?: string | null;
+  grantProfile?: string | null;
+}
+
+const EMPTY_OP_SET: ReadonlySet<string> = new Set();
+
+/**
+ * Former-starter pack operations kept callable on `starter` for explicit HTTP
+ * grants behind a `full` server ceiling (never past a narrower ceiling or
+ * `GBRAIN_MCP_FORCE_SURFACE`, and never exposing previously `full`-only ops):
+ * - `skills_member_self` grants keep their explicitly permitted former-starter
+ *   `skills`-pack ops (9 ops; `get_skill_policy`/`set_skill_policy` stay full-only).
+ * - Operator-pinned `starter` delegating-agent grants keep their explicitly
+ *   permitted former-starter `household` (`household_due`, `at_risk`) and
+ *   `action-policy` (`policy_check`, `log_action`, `get_action`) ops.
+ */
+export function grantedCompatOpsForAuth(
+  auth: GrantedCompatAuth | undefined,
+  surface: McpSurface,
+  ceiling?: McpSurface,
+): ReadonlySet<string> {
+  if (surface !== 'starter' || ceiling !== 'full') return EMPTY_OP_SET;
+  const forced = readForceSurfaceEnv();
+  if (forced && forced !== 'full') return EMPTY_OP_SET;
+  if (!auth || !Array.isArray(auth.allowedOperations) || auth.allowedOperations.length === 0) return EMPTY_OP_SET;
+  const out = new Set<string>();
+  if (auth.scopes?.includes('skills_member_self')) {
+    const skillsOps = packOps('skills');
+    for (const name of auth.allowedOperations) {
+      if (skillsOps.has(name)) out.add(name);
+    }
+  }
+  const pinnedAgentStarter = auth.surface === 'starter' && auth.surfaceSetBy === 'operator'
+    && (auth.grantProfile === 'delegating-agent' || auth.scopes?.includes('agent') === true);
+  if (pinnedAgentStarter) {
+    for (const name of auth.allowedOperations) {
+      if (FORMER_STARTER_AGENT_PACK_OPS.has(name)) out.add(name);
+    }
+  }
+  return out.size > 0 ? out : EMPTY_OP_SET;
+}
+
+export function filterOpsForSurface<T extends OperationMeta>(
+  ops: T[],
+  surface: McpSurface,
+  enabledPacks?: Iterable<ToolPackName>,
+  extraOps?: Iterable<string>,
+): T[] {
   if (surface === 'full') return ops;
   // FROZEN: 'verbs' is EXACTLY `op.verb === true` (MEMORY_VERBS v1) — core and
   // starter extend the ladder above it and must never alter these semantics.
-  if (surface === 'verbs') return ops.filter(op => op.verb === true);
-  if (surface === 'core') return ops.filter(op => CORE_OPS.has(op.name)).map(starterParams);
-  return ops.filter(op => STARTER_OPS.has(op.name)).map(starterParams);
+  const base = surface === 'verbs'
+    ? ops.filter(op => op.verb === true)
+    : surface === 'core'
+      ? ops.filter(op => CORE_OPS.has(op.name)).map(starterParams)
+      : ops.filter(op => STARTER_OPS.has(op.name)).map(starterParams);
+  if (!enabledPacks && !extraOps) return base;
+  const packNames = new Set<string>();
+  if (enabledPacks) {
+    for (const p of enabledPacks) for (const name of packOps(p)) packNames.add(name);
+  }
+  if (extraOps) {
+    for (const name of extraOps) packNames.add(name);
+  }
+  if (packNames.size === 0) return base;
+  const baseNames = new Set(base.map(op => op.name));
+  const extras = ops.filter(op => packNames.has(op.name) && !baseNames.has(op.name));
+  return extras.length ? [...base, ...extras] : base;
 }
 
 /** Shared params a starter op leaves off its schema; the op keeps the shared definition, so every surface validates the same object. */
 const STARTER_HIDDEN_PARAMS: Readonly<Record<string, ReadonlySet<string>>> = { remember: new Set(['expected_revision', 'force']) };
 
+/** Recursively strip fullSurfaceOnly fields inside nested object properties / array items / anyOf branches. */
+function stripNestedFullSurfaceOnly(p: ParamDef): ParamDef {
+  let next = p;
+  if (p.properties) {
+    const entries = Object.entries(p.properties);
+    const kept: Array<[string, ParamDef]> = [];
+    let changed = false;
+    for (const [k, child] of entries) {
+      if (child.fullSurfaceOnly) { changed = true; continue; }
+      const stripped = stripNestedFullSurfaceOnly(child);
+      if (stripped !== child) changed = true;
+      kept.push([k, stripped]);
+    }
+    if (changed) next = { ...next, properties: Object.fromEntries(kept) };
+  }
+  if (p.items) {
+    const items = stripNestedFullSurfaceOnly(p.items);
+    if (items !== p.items) next = { ...next, items };
+  }
+  if (p.anyOf) {
+    const anyOf = p.anyOf.map(stripNestedFullSurfaceOnly);
+    if (anyOf.some((b, i) => b !== p.anyOf![i])) next = { ...next, anyOf };
+  }
+  return next;
+}
+
 /** Starter ops advertise every param except the full-surface-only ones and their STARTER_HIDDEN_PARAMS. */
 function starterParams<T extends OperationMeta>(op: T): T {
   const hidden = STARTER_HIDDEN_PARAMS[op.name];
-  const keep = ([name, p]: [string, ParamDef]) => !p.fullSurfaceOnly && !hidden?.has(name);
-  const params = Object.entries(op.params);
-  if (params.every(keep)) return op;
-  return { ...op, params: Object.fromEntries(params.filter(keep)) };
+  const out: Record<string, ParamDef> = {};
+  let changed = false;
+  for (const [name, p] of Object.entries(op.params)) {
+    if (p.fullSurfaceOnly || hidden?.has(name)) { changed = true; continue; }
+    const stripped = stripNestedFullSurfaceOnly(p);
+    if (stripped !== p) changed = true;
+    out[name] = stripped;
+  }
+  return changed ? { ...op, params: out } : op;
 }
 
 const WINDOW = 'A window or part of the same page body that get_page already returns whole; gbrain\'s own large-page reads, next calls and refusals name it.';
-const SKILL = 'Sent by gbrain\'s shared-skill follower and named in its fixes; catalog reads stay confined to the grant.';
 const NARROW = 'Only narrows the read to sources the grant already reads, as search\'s listed source_ids does.';
 const LIST_FILTER = 'The starter list_pages description names it; it only filters pages the caller can already list.';
 const FULL_ROWS = 'The starter tool description and the lean-row contract name fields: "full" to restore every row field.';
@@ -301,7 +386,7 @@ const THIN_SOURCE = 'gbrain\'s thin client maps GBRAIN_SOURCE, .gbrain-source or
 export const STARTER_CALLABLE_PARAMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   get_page: {
     body: WINDOW, lines: WINDOW, bytes: WINDOW, around_chunk_id: WINDOW, context_lines: WINDOW, cursor: WINDOW, max_bytes: WINDOW,
-    view: WINDOW, outline_from: WINDOW, section: WINDOW, grep: WINDOW, context: WINDOW,
+    view: WINDOW, outline_from: WINDOW, grep: WINDOW, context: WINDOW,
     grammar_diagnostics: 'The line-grammar findings for the page being read; put_page and capture receipts on starter point at it.',
   },
   edit_page: { within: 'Narrows an edit to the byte range a get_page window hands back as edit_target.' },
@@ -340,9 +425,10 @@ export const STARTER_CALLABLE_PARAMS: Readonly<Record<string, Readonly<Record<st
     source_id: THIN_SOURCE, prefer_source_id: THIN_SOURCE,
     profile: 'The brain-ops skill names it and gbrain profile on a thin client sends it; it adds only the caller\'s own profile, read at the caller\'s scope.',
   },
-  list_skills: { schema_version: SKILL, cursor: SKILL, source_id: SKILL },
-  get_skill: { schema_version: SKILL, qualified_id: SKILL, expected_brain_id: SKILL, source_incarnation: SKILL, pack_id: SKILL, revision: SKILL },
-  get_skill_asset: { source_incarnation: SKILL, pack_id: SKILL, qualified_id: SKILL, expected_brain_id: SKILL },
+  request_tools: {
+    area: 'The request_tools {} catalog note names {area: "name"} to drill into one area; it only narrows the caller-visible catalog.',
+    detail: 'The request_tools {} catalog note names {detail: "full"} for per-tool summaries; it only expands summaries of the same caller-visible catalog.',
+  },
 };
 
 /**
@@ -353,6 +439,77 @@ export function paramCallable(op: OperationMeta, param: string, surface: McpSurf
   if (surface === 'full' || !(param in op.params)) return true;
   const listed = filterOpsForSurface([op], surface)[0];
   return !listed || param in listed.params || STARTER_CALLABLE_PARAMS[op.name]?.[param] !== undefined;
+}
+
+/**
+ * #9669: nested object/array-item parameters (`<param>[].<field>` or `<param>.<field>`) hidden via `fullSurfaceOnly`
+ * on narrower surfaces to keep the starter schema lean, yet still callable when passed directly or named in fixes.
+ */
+export const STARTER_CALLABLE_NESTED_PARAMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  edit_page: {
+    'edits[].expect_matches': 'Optional exact-match count guard on an edit_page item; narrows an edit without widening access or starter schema bytes.',
+  },
+};
+
+/** #9669: nested paths present in `params` whose full-surface ParamDef is hidden on `surface`. */
+export function nestedHiddenParamKeys(op: OperationMeta, params: Record<string, unknown>, surface: McpSurface): string[] {
+  if (surface === 'full') return [];
+  const listed = filterOpsForSurface([op], surface)[0];
+  if (!listed) return [];
+  const out: string[] = [];
+  const walk = (fullDef: ParamDef, listedDef: ParamDef | undefined, val: unknown, path: string): void => {
+    if (val === null || val === undefined) return;
+    if (fullDef.properties && typeof val === 'object' && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      for (const [k, childFull] of Object.entries(fullDef.properties)) {
+        if (!Object.hasOwn(rec, k) || rec[k] === undefined) continue;
+        const childPath = `${path}.${k}`;
+        const childListed = listedDef?.properties?.[k];
+        if (childFull.fullSurfaceOnly && !childListed) out.push(childPath);
+        else walk(childFull, childListed, rec[k], childPath);
+      }
+    }
+    if (fullDef.items && Array.isArray(val)) {
+      for (const item of val) walk(fullDef.items, listedDef?.items, item, `${path}[]`);
+    }
+  };
+  for (const [k, fullDef] of Object.entries(op.params)) {
+    const listedDef = listed.params[k];
+    if (!listedDef || !Object.hasOwn(params, k)) continue;
+    walk(fullDef, listedDef, params[k], k);
+  }
+  return [...new Set(out)];
+}
+
+/** #9669: whether a nested `fullSurfaceOnly` field hidden on `surface` is allowed via STARTER_CALLABLE_NESTED_PARAMS. */
+export function nestedParamCallable(op: OperationMeta, nestedPath: string, surface: McpSurface): boolean {
+  if (surface === 'full') return true;
+  const listed = filterOpsForSurface([op], surface)[0];
+  if (!listed) return true;
+  return STARTER_CALLABLE_NESTED_PARAMS[op.name]?.[nestedPath] !== undefined;
+}
+
+/** Recursively filter nested fullSurfaceOnly fields in a ParamDef to those callable on `surface` (used by request_tools {tools}). */
+export function filterCallableNestedParamDef(op: OperationMeta, def: ParamDef, path: string, surface: McpSurface): ParamDef {
+  if (surface === 'full') return def;
+  let next = def;
+  if (def.properties) {
+    const kept: Array<[string, ParamDef]> = [];
+    let changed = false;
+    for (const [k, child] of Object.entries(def.properties)) {
+      const childPath = `${path}.${k}`;
+      if (child.fullSurfaceOnly && !nestedParamCallable(op, childPath, surface)) { changed = true; continue; }
+      const filtered = filterCallableNestedParamDef(op, child, childPath, surface);
+      if (filtered !== child) changed = true;
+      kept.push([k, filtered]);
+    }
+    if (changed) next = { ...next, properties: Object.fromEntries(kept) };
+  }
+  if (def.items) {
+    const items = filterCallableNestedParamDef(op, def.items, `${path}[]`, surface);
+    if (items !== def.items) next = { ...next, items };
+  }
+  return next;
 }
 
 /** GST-3170: ops whose array parameter's items take the op's own parameter names (remember's items[]). */
@@ -405,8 +562,13 @@ export function paramCeiling(op: OperationMeta, param: string, surface: McpSurfa
 }
 
 /** The fail-closed allow-set handed to dispatchToolCall. */
-export function allowedOpNames(ops: OperationMeta[], surface: McpSurface): ReadonlySet<string> {
-  return new Set(filterOpsForSurface(ops, surface).map(o => o.name));
+export function allowedOpNames(
+  ops: OperationMeta[],
+  surface: McpSurface,
+  enabledPacks?: Iterable<ToolPackName>,
+  extraOps?: Iterable<string>,
+): ReadonlySet<string> {
+  return new Set(filterOpsForSurface(ops, surface, enabledPacks, extraOps).map(o => o.name));
 }
 
 // ---------------------------------------------------------------------------
@@ -650,18 +812,32 @@ export interface StdioSurfaceState {
   readonly readOnly: boolean;
   /** `mcp.allow_session_widen` as last resolved (boot, then each request_tools call). */
   widenAllowed: boolean;
+  /** Opt-in tool packs loaded into this stdio session via `request_tools { pack }`. */
+  readonly enabledPacks: ReadonlySet<ToolPackName>;
+  /** Exact pack operations admitted into this stdio session (bounded by caller grants/host confirmation). */
+  readonly enabledPackOps: ReadonlySet<string>;
   surfacedOps: OperationMeta[];
   allowedOps: ReadonlySet<string> | undefined;
   widen(to: McpSurface): { from: McpSurface; to: McpSurface; added: string[] };
+  enablePack(pack: ToolPackName, allowedNames?: Iterable<string>): { pack: ToolPackName; alreadyEnabled: boolean; added: string[] };
 }
 
 export function createStdioSurfaceState(
   ops: OperationMeta[],
-  init: { surface: McpSurface; source: SurfaceSource; readOnly: boolean; onWiden?: (change: { from: McpSurface; to: McpSurface; added: string[] }) => void },
+  init: {
+    surface: McpSurface;
+    source: SurfaceSource;
+    readOnly: boolean;
+    onWiden?: (change: { from: McpSurface; to: McpSurface; added: string[] }) => void;
+    onEnablePack?: (change: { pack: ToolPackName; added: string[] }) => void;
+  },
 ): StdioSurfaceState {
+  const enabledPacks = new Set<ToolPackName>();
+  const enabledPackOps = new Set<string>();
   const compute = (surface: McpSurface) => {
-    const surfacedOps = filterOpsForSurface(ops, surface).filter(op => !init.readOnly || isReadOnlyOperation(op));
-    const allowedOps = init.readOnly ? new Set(surfacedOps.map(op => op.name)) : surface === 'full' ? undefined : allowedOpNames(ops, surface);
+    const merged = filterOpsForSurface(ops, surface, undefined, enabledPackOps);
+    const surfacedOps = merged.filter(op => !init.readOnly || isReadOnlyOperation(op));
+    const allowedOps = init.readOnly ? new Set(surfacedOps.map(op => op.name)) : surface === 'full' ? undefined : new Set(surfacedOps.map(op => op.name));
     return { surface, surfacedOps, allowedOps };
   };
   const state: StdioSurfaceState = {
@@ -669,6 +845,8 @@ export function createStdioSurfaceState(
     registered: init.surface,
     readOnly: init.readOnly,
     widenAllowed: true,
+    enabledPacks,
+    enabledPackOps,
     ...compute(init.surface),
     widen(to) {
       const from = state.surface;
@@ -677,6 +855,19 @@ export function createStdioSurfaceState(
       const change = { from, to, added: state.surfacedOps.filter(op => !before.has(op.name)).map(op => op.name) };
       init.onWiden?.(change);
       return change;
+    },
+    enablePack(pack, allowedNames) {
+      const alreadyEnabled = enabledPacks.has(pack);
+      const before = new Set(state.surfacedOps.map(op => op.name));
+      const packSet = packOps(pack);
+      for (const name of allowedNames ? allowedNames : packSet) {
+        if (packSet.has(name)) enabledPackOps.add(name);
+      }
+      enabledPacks.add(pack);
+      Object.assign(state, compute(state.surface));
+      const added = state.surfacedOps.filter(op => !before.has(op.name)).map(op => op.name);
+      if (added.length > 0) init.onEnablePack?.({ pack, added });
+      return { pack, alreadyEnabled, added };
     },
   };
   return state;

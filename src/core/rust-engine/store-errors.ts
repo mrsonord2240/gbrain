@@ -16,6 +16,7 @@ import { originAlreadyClaimed } from '../persistence/origin-guard.ts';
 import { PageMissingError } from '../engine-errors.ts';
 import { PageRevisionConflictError } from '../page-state/types.ts';
 import { READ_ONLY_SQLSTATE } from '../postgres-engine/read-write-transactions.ts';
+import { capabilityMissing } from './errors.ts';
 
 export interface StoreErrorContext {
   member: string;
@@ -30,6 +31,15 @@ export interface StoreErrorContext {
 export function storeErrorCode(error: unknown): string | undefined {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
   return typeof code === 'string' ? code : undefined;
+}
+
+/**
+ * True for the store's refusal of a call on a transaction a panic or a failed undo left rollback-only (`invalid_state`,
+ * message `the transaction is aborted: ...`; rust/docs/store/transactions.md). A member that maps its own
+ * `invalid_state` refusal passes this one through unchanged.
+ */
+export function isAbortedTransaction(error: unknown): boolean {
+  return storeErrorCode(error) === 'invalid_state' && error instanceof Error && error.message.startsWith('the transaction is aborted:');
 }
 
 /** True for the rejections that are about a page's revision, which the page members re-read before they map. */
@@ -62,6 +72,9 @@ export function mapStoreError(error: unknown, ctx: StoreErrorContext): unknown {
       return originClaimed(error);
     case 'read_only_transaction':
       return Object.assign(new Error(`cannot execute ${ctx.member} in a read-only transaction`), { code: READ_ONLY_SQLSTATE });
+    case 'unmodeled_input':
+      if (ctx.member === 'listEffectRecoveries') return capabilityMissing('persistence_journal', ctx.member);
+      return error;
     default:
       return error;
   }

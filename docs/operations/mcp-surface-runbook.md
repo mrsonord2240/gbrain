@@ -55,7 +55,7 @@ widen as for a hidden tool (`request_tools {"surface":"full"}`) where the
 connection may widen, and otherwise asks the user, because only the operator widens
 a pinned client. `STARTER_CALLABLE_PARAMS` in `src/mcp/surface.ts` lists the few
 hidden parameters a starter caller may still pass, each with its reason (page
-windows, the shared-skill follower, the thin client's source binding, the
+windows, the thin client's source binding, the
 connection check, `remember` `valid_from` (already accepted inside `items`), a delegating client's `submit_agent` `queue`, `model` and
 `allowed_slug_prefixes`, `list_pages` paging with `offset`). An agent job (`submit_agent`)
 records the surface of the connection that submitted it, and its tool calls are refused
@@ -63,13 +63,18 @@ the same way; a job queued before the surface was recorded keeps the full surfac
 it finishes. A queued or running job keeps the surface it was submitted under even if the
 operator later narrows the client; cancelling the job or withdrawing the grant stops it. `request_tools {tools}` describes only the parameters the caller's surface
 may pass. Structured fixes never name a parameter the caller's
-surface refuses (`page_not_found` offers a search instead of `include_deleted`);
-plain-text suggestions may still name one.
+surface refuses (`page_not_found` emits an `include_deleted` fix only when a
+caller-visible soft-deleted tombstone exists and the surface allows
+`include_deleted`, omitting the retry fix otherwise);
+plain-text suggestions may still name one. Tool descriptions returned by
+`tools/list` and `request_tools` also filter static cross-references through
+the session's callable tool predicate, so restricted or narrowed surfaces never
+advertise uncallable tools.
 
-**Session widening.** On the owner's stdio pipe, `request_tools {surface}`
-widens this session's tool set (never past `--access read-only` or
-`GBRAIN_MCP_FORCE_SURFACE`), sends `tools/list_changed`, and returns the new
-tools' schemas. Codex and OpenClaw never take a new tool in the turn that asked
+**Session widening and opt-in packs.** On the owner's stdio pipe,
+`request_tools {pack}` loads an opt-in pack (`household`, `action-policy`,
+`skills`) and `request_tools {surface}` widens the surface (never past
+`--access read-only` or `GBRAIN_MCP_FORCE_SURFACE`), sending `tools/list_changed`. Codex and OpenClaw never take a new tool in the turn that asked
 for it ([client behaviour](../protocol/AGENT_OPERATOR_v1.md#tool-catalog-changes-toolslist_changed)),
 so for those clients the note says so and names the lasting route instead.
 Nothing is written; a new session starts at the registered surface. Each widen
@@ -418,9 +423,11 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","a
 ## Temporary code-inspection availability
 
 `code_def`, `code_refs`, `code_callers`, `code_callees`, `code_blast`, and
-`code_flow` are temporarily restricted to explicitly trusted local callers.
-Remote and unset-trust calls receive an availability error before code storage
-or traversal caches are read. Remote search also omits optional code-graph
+`code_flow` are marked `localOnly` and temporarily restricted to explicitly
+trusted local callers. Remote HTTP MCP catalogs (`tools/list`, `request_tools`)
+do not advertise them and remote MCP calls return `unknown_tool`; direct
+in-handler remote or unset-trust calls still receive an availability error
+before code storage or traversal caches are read. Remote search also omits optional code-graph
 expansion. Rebuilding search chunks restores ordinary chunk retrieval; it does
 not lift this separate code-tool restriction. No remote permission override is
 available. Trusted local code commands retain their existing behavior.

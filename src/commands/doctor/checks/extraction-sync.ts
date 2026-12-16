@@ -10,11 +10,12 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { probeSourceGitState } from '../../../core/git-head.ts';
 // v0.41.32.0: remote staleness reads the stored newest_content_at column via
 // this pure comparator (no git subprocess on the HTTP MCP doctor path).
-import { lagFromContentMs, loadSyncFreshnessSources, resolveStalenessCeilingSeconds } from '../../../core/source-health.ts';
+import { lagFromContentMs, loadSyncFreshnessSources, resolveStalenessCeilingSeconds, syncIncludesWorkingTree } from '../../../core/source-health.ts';
 import { resolveHoursEnv } from '../../../core/env-number.ts';
 import { chunkerStamp } from '../../../core/chunkers/code.ts';
 import { formatSmallBrainBacklogNote } from '../../../core/link-extraction-watermark.ts';
 import { extractionLagVerdict, extractionRoutes, heldExtractionReport, readExtractionLag } from '../../../core/extraction-lag.ts';
+import { StatementDeadlineError } from '../../../core/statement-deadline.ts';
 import { isMissingSchemaObject } from '../../../core/utils.ts';
 import { ATOM_PROVENANCE_CTE, unchangedBodyAtoms } from './atom-body-recheck.ts';
 import { countRetirableStaleAtoms } from '../../../core/repair/stale-atoms.ts';
@@ -39,7 +40,8 @@ import { connectorAuthorities } from '../../../core/persistence/connector-author
 import { parseSourceConfig } from '../../../core/sources-load.ts';
 import { checkError } from '../check-fix.ts';
 import { checkpointMovedFix, firstSyncRunning, noSuccessfulSync, receiptContentDirectory, stoppedConnectorIssues, type SyncOutcomeEntry } from '../sync-outcome.ts';
-import { haltReasonsWithUnknown, readRecordedHaltReasons7d, topHaltReason } from '../../../core/extract/rollup-writer.ts';
+import { activeProviderAuthOutageCheck, haltReasonsWithUnknown, readRecordedHaltReasons7d, topHaltReason } from '../../../core/extract/rollup-writer.ts';
+import { doctorVerify } from '../check-fix.ts';
 
 /** Local alias; the shared warn-once memo lives in core so it can't fork per module. */
 const _resolveSyncFreshnessHours = resolveHoursEnv;
@@ -103,14 +105,14 @@ export { EXTRACTION_LAG_WARN_PCT_DEFAULT, EXTRACTION_LAG_MIN_PAGES } from '../..
  */
 export async function checkLinksExtractionLag(
   engine: BrainEngine,
-  opts?: { sourceId?: string; remote?: boolean },
+  opts?: { sourceId?: string; remote?: boolean; deadlineAt?: number },
 ): Promise<Check> {
   const name = 'links_extraction_lag';
   const sourceId = opts?.sourceId;
   try {
     // #6803 (D1): one statement and one verdict shared with the sync nudge; attendance-blocked pages (#5761: stale
     // only by an unresolved attendee, `extract --stale` cannot clear them) are reported apart from lag.
-    const lag = await readExtractionLag(engine, { sourceId });
+    const lag = await readExtractionLag(engine, { sourceId, deadlineAt: opts?.deadlineAt });
     const { total, actionable: stale, attendance_blocked: attendanceBlocked, held = 0 } = lag;
     if (total === 0) {
       return { name, status: 'ok', message: 'Extraction lag not applicable (no pages)' };
@@ -143,6 +145,7 @@ export async function checkLinksExtractionLag(
     if (heldFix) details.held_fix = heldFix;
     return { name, status: verdict.status, message: `${stale}/${total} pages (${pctStr}%)${scope} ${what}${mentionNote}. ${fixText}${blockedNote}${heldNote}`, details, fix };
   } catch (e) {
+    if (e instanceof StatementDeadlineError) throw e;
     // Pre-v112 brain: links_extracted_at column doesn't exist yet. Graceful OK
     // (migration/bootstrap adds it; nothing to assess until then).
     if (isMissingSchemaObject(e, 'column', 'links_extracted_at')) {
@@ -982,12 +985,10 @@ export async function computeExtractHealthCheck(
       rollup_write_failures: number;
       last_updated_at: Date | string | null;
       last_halt_age_days: number | string | null;
+      recent_completed_count: number | string | null;
     };
 
-    // #4482: expected_limit_count (migration v141) counts runs that stopped
-    // at an EXPECTED budget/deadline cap — successful partial progress, not
-    // failures. Pre-v141 brains lack the column; retry without it (caps read
-    // as 0, i.e. "unknown" — old conflated halt rows keep today's semantics).
+    // #4482: expected_limit_count (v141) counts expected budget/deadline caps; pre-v141 brains retry without it.
     const rollupQuery = (withExpected: boolean) =>
       `SELECT
          kind,
@@ -996,6 +997,7 @@ export async function computeExtractHealthCheck(
          SUM(eval_fail_count) AS eval_fail_count,
          SUM(halt_count) AS halt_count,
          SUM(round_completed_count) AS round_completed_count,
+         COALESCE(SUM(${withExpected ? 'round_completed_count + expected_limit_count' : 'round_completed_count'}) FILTER (WHERE day >= (now() AT TIME ZONE 'UTC')::date - 1), 0) AS recent_completed_count,
          ${withExpected ? 'SUM(expected_limit_count)' : '0'} AS expected_limit_count,
          SUM(rollup_write_failures) AS rollup_write_failures,
          MAX(updated_at) AS last_updated_at,
@@ -1011,8 +1013,8 @@ export async function computeExtractHealthCheck(
       if (!isMissingSchemaObject(err, 'column', 'expected_limit_count')) throw err;
       rows = await engine.executeRaw<RollupRow>(rollupQuery(false), []);
     }
-    // #5495: recorded halt reasons per kind over the same 7 days (migration v239).
-    const recordedReasons = await readRecordedHaltReasons7d(engine);
+    const recentReasons = new Map<string, Record<string, number>>();
+    const recordedReasons = await readRecordedHaltReasons7d(engine, recentReasons);
 
     if (rows.length === 0) {
       return {
@@ -1075,8 +1077,9 @@ export async function computeExtractHealthCheck(
       0,
     );
 
-    // High halt rates: per F-OUT-19 doctor surfaces extractor health
-    // distinctly from rollup write health.
+    const recentCompleted = new Map(rows.map(r => [r.kind, Number(r.recent_completed_count) || 0]));
+    const authOutage = activeProviderAuthOutageCheck(kinds, recentReasons, recentCompleted, totalRollupFailures, doctorVerify(name));
+    if (authOutage) return authOutage;
     const highHaltKinds = kinds.filter(k => k.halt_rate > 0.10);
 
     if (highHaltKinds.length > 0) {
@@ -1273,6 +1276,7 @@ export async function checkSyncFreshness(
     let upstream_unknown_count = 0, upstream_behind_count = 0;
     const staleIds: string[] = [];
     const stoppedConnectors = await stoppedConnectorIssues(engine, sources, now - failMs).catch(() => new Map());
+    const includeWorkingTree = await syncIncludesWorkingTree(engine);
     for (const source of sources) {
       if (ownedContent.has(source.id)) { writer_owned_count++; continue; }
       if (catalogPacks.ids.has(source.id)) { read_only_pack_count++; continue; }
@@ -1385,11 +1389,7 @@ export async function checkSyncFreshness(
       // masked (D7): it disables the fallback too.
       let cloneUnavailable = false;
       if (localOnly) {
-        const gitState = probeSourceGitState(
-          source.local_path,
-          source.last_commit,
-          { requireCleanWorkingTree: 'ignore-untracked' },
-        );
+        const gitState = probeSourceGitState(source.local_path, source.last_commit, { requireCleanWorkingTree: includeWorkingTree === false ? 'ignore-untracked-when-detached' : 'ignore-untracked' });
         const chunkerMatch = source.chunker_version === currentChunkerVersion;
         if (gitState === 'unchanged' && chunkerMatch) {
           unchanged_count++;

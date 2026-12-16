@@ -19,7 +19,7 @@ import { admitAcrossCliCalls, processNoticeLedger, mutedNoticeCodes } from '../c
 import { takeChatFallbackHopNotices } from '../core/ai/fallback-hop-queue.ts';
 import { getCliOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
-import type { RetrievalCoverage } from '../core/search/retrieval-coverage.ts';
+import { isPendingProjectionCappedZero, type RetrievalCoverage } from '../core/search/retrieval-coverage.ts';
 import { degradedStampFor, degradedStampLine, type DegradedStamp } from '../core/degraded-stamp.ts';
 
 let pending: Notice[] = [];
@@ -28,10 +28,18 @@ export function captureOpNotice(n: Notice): void {
   pending.push(n);
 }
 
-/** #6696 (A4): a local write's output carries the capacity notices (60 s snapshot, hourly per scope); a failed read adds none. */
+/** #6696 (A4) / #11380: a local write's output carries capacity notices (cross-process cached, skipped when `write_capacity_low` is muted); a failed read adds none. */
 export async function captureCapacityNotices(engine: import('../core/engine.ts').BrainEngine): Promise<void> {
-  const { capacityNotices, CAPACITY_READ_WAIT_MS } = await import('../core/persistence/capacity-snapshot.ts');
-  for (const notice of await capacityNotices(engine, { throttle: true, deadlineAt: Date.now() + CAPACITY_READ_WAIT_MS }).catch(() => [])) pending.push(notice);
+  const [{ capacityNotices, CAPACITY_READ_WAIT_MS }, { fileSharedCapacityCache }] = await Promise.all([
+    import('../core/persistence/capacity-snapshot.ts'),
+    import('./capacity-shared-cache.ts'),
+  ]);
+  for (const notice of await capacityNotices(engine, {
+    throttle: true,
+    deadlineAt: Date.now() + CAPACITY_READ_WAIT_MS,
+    muted: mutedNoticeCodes(),
+    sharedCache: fileSharedCapacityCache,
+  }).catch(() => [])) pending.push(notice);
 }
 
 /**
@@ -130,7 +138,7 @@ const INCOMPLETE_STAGES: ReadonlySet<string> = new Set(['vector_candidates_incom
 export function retrievalIncompleteLine(meta: Record<string, unknown> | null | undefined): string {
   const coverage = meta?.coverage as RetrievalCoverage | undefined;
   const total = coverage?.pending_projection, could = coverage?.could_affect?.pending_projection;
-  const counted = typeof total === 'number' && typeof could === 'number';
+  const counted = typeof total === 'number' && typeof could === 'number' && !isPendingProjectionCappedZero(coverage);
   const stages = (Array.isArray(meta?.degraded) ? [...new Set((meta.degraded as Array<{ stage?: string }>).map(d => d?.stage))] : [])
     .filter((s): s is string => typeof s === 'string' && INCOMPLETE_STAGES.has(s))
     .filter(s => s !== 'projection_pending' || !counted || (could > 0 && admitAcrossCliCalls(`${cliBrainKey()}|projection_pending`, total)));

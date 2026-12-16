@@ -23,11 +23,15 @@
  *  - `link_source='mentions'` writes are filtered out of backlink-count for
  *    search ranking (see postgres-engine.ts/pglite-engine.ts).
  *  - Self-link guard.
- *  - Ignore-list applied at gazetteer-build time, not match time. Built-in
- *    ambiguous tokens (Apple, Amazon, Square, Stripe, Box) are dropped from
- *    the gazetteer only when no corresponding entity page exists: a page the
- *    user created is trusted. `mentions.ignore` names are dropped always;
- *    pages listed in `mentions.exclude_slugs` get no entry at all (#5829).
+ *  - Ignore-list and single-word common-word gate applied at gazetteer-build
+ *    time, not match time (GST-5451). Built-in ambiguous tokens
+ *    (DEFAULT_IGNORE_LIST) and curated single-word English stopwords / generic
+ *    nouns / pure-numeric tokens are suppressed even when a page with that
+ *    title exists, unless explicitly opted in via `mentions.allow`.
+ *    `mentions.ignore` names always drop (even over `mentions.allow`); pages
+ *    listed in `mentions.exclude_slugs` get no entry at all (#5829). Explicit
+ *    `[[wikilinks]]`, `[markdown](links)`, and manual `add_link` are never
+ *    affected.
  */
 
 import { createHash } from 'crypto';
@@ -41,6 +45,7 @@ import { isGenericEntityToken } from './entity-name-quality.ts';
 import { ALWAYS_LINKABLE_TYPES, canonicalTypeOf, linkableTypesFor, loadSourcePack, readMentionPolicy, type MentionPolicy, type PackTypes } from './mentions/policy.ts';
 import { siblingVerdict, type SiblingCandidate } from './mentions/siblings.ts';
 import { isShortCode } from './mentions/short-codes.ts';
+import { isNoisySingleWordName } from './mentions/common-words.ts';
 import { HANDLE_FRONTMATTER_KEYS } from './mentions/handle-keys.ts';
 import { bodyBlocks } from './page-body/segment-blocks.ts';
 import { OperationError } from './ops/contract.ts';
@@ -64,14 +69,11 @@ const MIN_CJK_NAME_LENGTH = 2;
 /**
  * Built-in ignore list — common ambiguous tokens whose body-text mentions
  * are usually NOT references to the named brand/entity. Suppressed at
- * gazetteer-build time when no corresponding entity page exists.
- *
- * Per CK12 (codex outside-voice): if the user has explicitly created
- * `companies/apple` as a page, they want auto-link → ignore-list does
- * not override gazetteer presence. The list only suppresses entries
- * that would NOT otherwise be in the gazetteer.
+ * gazetteer-build time even when a page with that title exists (GST-5451),
+ * unless explicitly opted in via `mentions.allow`. Explicit `[[wikilinks]]`
+ * and `[markdown](links)` remain unaffected.
  */
-const DEFAULT_IGNORE_LIST = ['Apple', 'Amazon', 'Square', 'Stripe', 'Box', 'Meta', 'Target', 'Oracle'];
+export const DEFAULT_IGNORE_LIST: readonly string[] = ['Apple', 'Amazon', 'Square', 'Stripe', 'Box', 'Meta', 'Target', 'Oracle'];
 
 /** Where a gazetteer name came from: the page title or a `page_aliases` row's origin. */
 export type GazetteerOrigin = 'title' | 'frontmatter' | 'declared' | 'subject';
@@ -161,7 +163,7 @@ export function hashGazetteer(gazetteer: Gazetteer): string {
     for (const e of bucket) entries.push(`${e.source_id}\0${e.slug}\0${e.title}\0${e.tokens.join(' ')}\0${e.matchText ?? ''}${e.caseTokens ? `\0${e.caseTokens.join(' ')}` : ''}${e.atOnly ? '\0@' : ''}`);
   }
   // Matching semantics are part of the resume identity, not just DB contents.
-  return createHash('sha256').update('katakana-boundaries-v5\n').update(entries.sort().join('\n')).digest('hex').slice(0, 8);
+  return createHash('sha256').update('common-word-gate-v6\n').update(entries.sort().join('\n')).digest('hex').slice(0, 8);
 }
 
 /** One row of the saved entry set the mention pass diffs (mention_gazetteer_entries). */
@@ -206,7 +208,7 @@ export interface DroppedName {
   slug: string;
   name: string;
   origin: GazetteerOrigin;
-  reason: 'below_min_length' | 'generic_token' | 'alias_collision' | 'ambiguous_first_word' | 'ignored' | 'excluded_slug' | 'title_wins';
+  reason: 'below_min_length' | 'generic_token' | 'common_word' | 'alias_collision' | 'ambiguous_first_word' | 'ignored' | 'excluded_slug' | 'title_wins';
 }
 
 export interface BuildGazetteerOpts {
@@ -561,8 +563,9 @@ export async function buildGazetteer(
   const kindOf = new Map(rows.map(r => [`${r.source_id ?? 'default'}\0${r.slug}`, canonicalTypeOf(r.type, packBySource.get(r.source_id ?? 'default') ?? null)]));
   const isPerson = (src: string, slug: string) => kindOf.get(`${src}\0${slug}`) === 'person';
 
-  const ignoreSet = new Set<string>(DEFAULT_IGNORE_LIST);
+  const defaultIgnore = new Set(DEFAULT_IGNORE_LIST.map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   const userIgnore = new Set(policy.ignore.map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
+  const userAllow = new Set((policy.allow ?? []).map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   const excludedSlugs = new Set(policy.excludeSlugs);
 
   // page_aliases rows joined to LIVE linkable entity pages (read before the
@@ -655,28 +658,19 @@ export async function buildGazetteer(
     const src = row.source_id ?? 'default';
     const base = { source_id: src, slug: row.slug, name: row.title, origin: 'title' as const };
     if (excludedSlugs.has(row.slug)) { drop({ ...base, reason: 'excluded_slug' }); continue; }
+    const tokens = tokenizeTitle(row.title);
+    const tokenKey = tokens.join(' ');
+    if (tokenKey && userIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+    if (tokens.length === 0) { drop({ ...base, reason: 'common_word' }); continue; }
     if (!hasCJK(row.title) && row.title.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
     if (hasCJK(row.title) && cjkCharCount(row.title) < MIN_CJK_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    // CK12 policy: an ignore-listed name the user explicitly created a page
-    // for is always allowed, so DEFAULT_IGNORE_LIST never drops a TITLE
-    // (every row here is a real page); it bites on the ALIAS entries below,
-    // which are not user-created pages. `mentions.ignore` and
-    // `mentions.exclude_slugs` are the operator's levers for titles.
-
-    const tokens = tokenizeTitle(row.title);
-    if (tokens.length === 0) continue;
-    if (tokens[0]!.length < MIN_NAME_LENGTH && tokens.length === 1) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (userIgnore.has(tokens.join(' '))) { drop({ ...base, reason: 'ignored' }); continue; }
-    // #4222: a single-generic-token title ("Will", "Chief", "Info") is a
-    // junk-hub magnet — every prose occurrence of the word would accrete
-    // another mention edge onto a near-empty page. Dropped from the gazetteer
-    // even though the page exists (unlike the CK12 ignore-list rule above,
-    // which trusts user-created pages: these titles are overwhelmingly
-    // extractor-minted, and the page itself stays intact — only the
-    // auto-link accretion stops). #6958: every page type, not only person
-    // (a company titled "Info" magnetized the same way). Multi-token titles
-    // ("Will Smith") are unaffected; aliases of every type are checked below.
-    if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+    if (tokens.length === 1 && !hasCJK(tokens[0]!) && tokens[0]!.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
+    const allowed = userAllow.has(tokenKey);
+    if (!allowed) {
+      if (defaultIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (isNoisySingleWordName(row.title, tokens)) { drop({ ...base, reason: 'common_word' }); continue; }
+    }
     noteFirstWord(src, tokens);
     if (tokens.length === 1 && isPerson(src, row.slug) && [...personFirstWords.get(src)?.get(tokens[0]!) ?? []].some(s => s !== row.slug)) { drop({ ...base, reason: 'ambiguous_first_word' }); continue; }
     const entry: GazetteerEntry = { slug: row.slug, source_id: src, title: row.title, tokens, origin: 'title', matchText: row.title, ...stubFlag(src, row.slug) };
@@ -704,7 +698,7 @@ export async function buildGazetteer(
   //     name in the same source is dropped
   //   - a case-sensitive row (a single-token declared alias) matches only
   //     the original-case text
-  const ignoreLc = new Set(Array.from(ignoreSet, (n) => n.toLowerCase()));
+  const ignoreLc = defaultIgnore;
   // Per-source title index for alias-vs-title collision checks.
   const titleBySource = new Set<string>();
   for (const r of rows) {
@@ -746,15 +740,20 @@ export async function buildGazetteer(
     if (claim.slugs.size > 1 && !claim.shared) { drop({ ...base, reason: 'alias_collision' }); continue; }
     // A declared 2-3 character code passed the own-page cue gate at derivation; it links only as written.
     const shortCode = a.origin === 'declared' && !!a.case_sensitive && !!a.alias_text && isShortCode(a.alias_text);
+    const tokens = tokenizeTitle(alias);
+    const tokenKey = tokens.join(' ');
+    if (tokenKey && userIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+    if (tokens.length === 0) { drop({ ...base, reason: 'common_word' }); continue; }
     if (alias.length < MIN_NAME_LENGTH && !hasCJK(alias) && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
     if (hasCJK(alias) && cjkCharCount(alias) < MIN_CJK_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (ignoreLc.has(alias.toLowerCase())) { drop({ ...base, reason: 'ignored' }); continue; }
-    const tokens = tokenizeTitle(alias);
-    if (tokens.length === 0) continue;
-    if (titleBySource.has(`${src} ${alias.toLowerCase()}`) && !yielded.has(`${src}\0${tokens.join(' ')}\0${a.slug}`)) { drop({ ...base, reason: 'title_wins' }); continue; }
-    if (tokens[0]!.length < MIN_NAME_LENGTH && tokens.length === 1 && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (userIgnore.has(tokens.join(' '))) { drop({ ...base, reason: 'ignored' }); continue; }
-    if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+    if (tokens.length === 1 && !hasCJK(tokens[0]!) && tokens[0]!.length < MIN_NAME_LENGTH && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
+    const allowed = userAllow.has(tokenKey);
+    if (!allowed) {
+      if (ignoreLc.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (!shortCode && isNoisySingleWordName(alias, tokens)) { drop({ ...base, reason: 'common_word' }); continue; }
+    }
+    if (titleBySource.has(`${src} ${alias.toLowerCase()}`) && !yielded.has(`${src}\0${tokenKey}\0${a.slug}`)) { drop({ ...base, reason: 'title_wins' }); continue; }
     const caseTokens = a.case_sensitive && a.alias_text ? caseTokensOf(a.alias_text) : undefined;
     const entry: GazetteerEntry = { slug: a.slug, source_id: src, title: a.title, tokens, origin, matchText: alias,
       ...(caseTokens && caseTokens.length === tokens.length ? { caseTokens } : {}), ...(claim.shared ? { shared: true as const } : {}),
@@ -780,8 +779,11 @@ export async function buildGazetteer(
       if (excludedSlugs.has(row.slug)) { drop({ ...base, reason: 'excluded_slug' }); continue; }
       if ((explicit.get(`${src}\0${key}`)?.size ?? 0) > 1) { drop({ ...base, reason: 'alias_collision' }); continue; }
       if (handle.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-      if (ignoreLc.has(handle) || userIgnore.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
-      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (userIgnore.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (!userAllow.has(key)) {
+        if (ignoreLc.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
+        if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      }
       const entry: GazetteerEntry = { slug: row.slug, source_id: src, title: row.title, tokens, origin: 'frontmatter', matchText: handle, ...stubFlag(src, row.slug) };
       add({ ...entry, matchText: `@${handle}`, atOnly: true });
       const k = `${src}\0${key}\0${row.slug}`;
@@ -931,15 +933,182 @@ function hasKatakanaMatchBoundary(
  * returned mention offsets index into the ORIGINAL text not the stripped
  * text — useful for downstream debugging tools).
  */
+/**
+ * #9741: blank out non-prose link syntax before mention tokenizing while keeping
+ * exact 1-to-1 character offsets and preserving visible display text:
+ *   - Piped wikilink target `[[target|Display]]` -> blanks `[[target|`, keeps `Display`
+ *   - Unpiped wikilink target `[[target]]` -> blanks `[[target]]`
+ *   - Markdown link/image destination `](...)` -> handles balanced parentheses and `<...>`
+ *   - Bare URLs (`https://...`, `http://...`, `www....`) -> handles balanced parentheses
+ */
+function maskLinkSyntax(text: string): string {
+  if (!text || !/(\[\[|\]\(|https?:\/\/|www\.)/i.test(text)) return text;
+  // Iterate UTF-16 code units so indices stay 1-to-1 with text.slice and Mention.offset even around surrogate pairs/emoji.
+  const chars = text.split('');
+  const len = chars.length;
+  const blankRange = (start: number, end: number) => {
+    for (let k = start; k < end; k++) if (chars[k] !== '\n') chars[k] = ' ';
+  };
+  let noBracketCloseUntil = -1;
+  let noParenCloseUntil = -1;
+  // Per-line closing-paren suffix info & linear scan budget so malformed '](...)' lines stay O(N) even with trailing ')'.
+  let lineEnd = -1;
+  let lineCloses = 0;
+  let lineClosePos = -1;
+  let lineFailedBudget = 0;
+  const ensureLineParenStats = (at: number) => {
+    if (at < lineEnd) {
+      while (lineClosePos < at) {
+        if (chars[lineClosePos] === ')') lineCloses--;
+        lineClosePos++;
+      }
+      return;
+    }
+    let end = at;
+    let closes = 0;
+    while (end < len && chars[end] !== '\n') {
+      if (chars[end] === ')') closes++;
+      end++;
+    }
+    lineEnd = end;
+    lineCloses = closes;
+    lineClosePos = at;
+    lineFailedBudget = Math.max(4096, (end - at) * 4);
+  };
+  let i = 0;
+  while (i < len) {
+    // 1. Wikilinks: [[target]] or [[target|display]] on a single line (O(N): cache failed scan to EOL).
+    if (chars[i] === '[' && i + 1 < len && chars[i + 1] === '[' && i >= noBracketCloseUntil) {
+      let j = i + 2;
+      let pipe = -1;
+      let closed = -1;
+      let nestedOpen = -1;
+      while (j < len && chars[j] !== '\n') {
+        if (chars[j] === '[' && j + 1 < len && chars[j + 1] === '[') { nestedOpen = j; break; }
+        if (chars[j] === '|' && pipe === -1) pipe = j;
+        if (chars[j] === ']' && j + 1 < len && chars[j + 1] === ']') { closed = j + 2; break; }
+        j++;
+      }
+      if (nestedOpen !== -1) {
+        i += 2;
+        continue;
+      }
+      if (closed !== -1) {
+        if (pipe !== -1) {
+          blankRange(i, pipe + 1);
+          i = pipe + 1;
+        } else {
+          // Blank slug/path targets ([[notes/foo]], [[widget-co-launch]]); leave plain [[Title]] visible.
+          const target = text.slice(i + 2, closed - 2).trim();
+          if (target.includes('/') || /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(target)) {
+            blankRange(i, closed);
+          }
+          i = closed;
+        }
+        continue;
+      }
+      noBracketCloseUntil = j;
+    }
+    // 2. Markdown link/image destination: ](...) with balanced parens and optional <...> / whitespace-preceded quoted title.
+    if (chars[i] === ']' && i + 1 < len && chars[i + 1] === '(' && i >= noParenCloseUntil) {
+      ensureLineParenStats(i + 2);
+      if (lineCloses === 0 || lineFailedBudget <= 0) {
+        noParenCloseUntil = lineEnd;
+      } else {
+        let j = i + 2;
+        let depth = 1;
+        let inAngle = false;
+        let quote: string | null = null;
+        let closesLeft = lineCloses;
+        while (j < lineEnd && depth > 0 && depth <= closesLeft) {
+          const ch = chars[j]!;
+          if (ch === '\\' && j + 1 < lineEnd) {
+            if (chars[j + 1] === ')') closesLeft--;
+            j += 2;
+            continue;
+          }
+          if (ch === ')') closesLeft--;
+          if (quote) {
+            if (ch === quote) quote = null;
+          } else if (inAngle) {
+            if (ch === '>') inAngle = false;
+          } else if (ch === '<' && j === i + 2) {
+            inAngle = true;
+          } else if ((ch === '"' || ch === "'") && j > i + 2 && /\s/.test(chars[j - 1]!)) {
+            quote = ch;
+          } else if (ch === '(') {
+            depth++;
+          } else if (ch === ')') {
+            depth--;
+          }
+          j++;
+        }
+        if (depth === 0) {
+          blankRange(i + 1, j);
+          i = j;
+          continue;
+        }
+        lineFailedBudget -= (j - (i + 2)) + 1;
+        if (lineFailedBudget <= 0) noParenCloseUntil = lineEnd;
+      }
+    }
+    // 3. Bare URLs: https://..., http://..., www.... with balanced parentheses.
+    if ((i === 0 || !/[A-Za-z0-9_]/.test(chars[i - 1]!)) && (chars[i] === 'h' || chars[i] === 'H' || chars[i] === 'w' || chars[i] === 'W')) {
+      const slice = text.slice(i, i + 8).toLowerCase();
+      if (slice.startsWith('https://') || slice.startsWith('http://') || slice.startsWith('www.')) {
+        let j = i;
+        let parenDepth = 0;
+        while (j < len) {
+          const ch = chars[j]!;
+          if (/\s/.test(ch) || ch === '<' || ch === '>' || ch === ']' || ch === '"' || ch === "'") break;
+          if (ch === '(') { parenDepth++; j++; continue; }
+          if (ch === ')') {
+            if (parenDepth === 0) break;
+            parenDepth--;
+            j++;
+            continue;
+          }
+          j++;
+        }
+        blankRange(i, j);
+        i = j;
+        continue;
+      }
+    }
+    i++;
+  }
+  return chars.join('');
+}
+
+export interface PreparedMentionScan {
+  stripped: string;
+  tokens: ReturnType<typeof tokenizeForScan>;
+  tokenSet: ReadonlySet<string>;
+}
+
+export function prepareMentionScan(text: string): PreparedMentionScan {
+  if (!text) return { stripped: '', tokens: [], tokenSet: new Set() };
+  const stripped = maskLinkSyntax(stripCodeBlocks(text, { onHtmlComment: () => {} }));
+  const tokens = tokenizeForScan(stripped);
+  return { stripped, tokens, tokenSet: new Set(tokens.map(t => t.text)) };
+}
+
 export function findMentionedEntities(
   text: string,
   gazetteer: Gazetteer,
   opts: FindMentionsOpts,
 ): Mention[] {
   if (!text || gazetteer.size === 0) return [];
-  const stripped = stripCodeBlocks(text, { onHtmlComment: () => {} });
-  const tokens = tokenizeForScan(stripped);
-  if (tokens.length === 0) return [];
+  return findMentionedEntitiesInPrepared(prepareMentionScan(text), gazetteer, opts);
+}
+
+export function findMentionedEntitiesInPrepared(
+  prepared: PreparedMentionScan,
+  gazetteer: Gazetteer,
+  opts: FindMentionsOpts,
+): Mention[] {
+  const { stripped, tokens } = prepared;
+  if (gazetteer.size === 0 || tokens.length === 0) return [];
   const scripts = entryScriptCache();
   const ignored = new Set((opts.ignoreNames ?? []).map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   // A case-sensitive entry matches only the original-case body text.

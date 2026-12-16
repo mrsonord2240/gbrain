@@ -15,6 +15,7 @@
 //!
 //! Deleting a source removes its tombstones (`ON DELETE CASCADE`, [`remove_source_rows`]).
 
+#[cfg(test)]
 use super::fact_fingerprint;
 use crate::Store;
 use crate::env::is_uuid;
@@ -25,6 +26,7 @@ use crate::links::no_nul;
 use crate::pages::read_page_by_id;
 use crate::sources::require_source;
 use crate::takes::page_takes;
+use crate::trust::fingerprint::WithdrawalMatcher;
 use crate::{get_json, put_json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -89,6 +91,54 @@ fn key(parts: &[&str]) -> Vec<u8> {
     key
 }
 
+/// One take purge tombstone of a source as `listPurgeTombstones` answers it (the `take_purges` columns).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TakePurgeTombstone {
+    pub subject: String,
+    pub claim_hash: String,
+    pub request_id: Option<String>,
+}
+
+/// Every take purge tombstone of `source_id` with its request, in key order: (subject, claim_hash),
+/// each in byte order, as `ORDER BY subject COLLATE "C", claim_hash COLLATE "C"` sorts them.
+pub(crate) fn take_purge_tombstones(
+    read: &dyn KvRead,
+    source_id: &str,
+) -> Result<Vec<TakePurgeTombstone>> {
+    if source_id.contains('\0') {
+        return Ok(Vec::new());
+    }
+    let prefix = key(&[source_id]);
+    let mut rows = Vec::new();
+    let mut failed = None;
+    scan_prefix(read, &prefix, false, &mut |k, v| {
+        let parts: Vec<&[u8]> = k[prefix.len()..].split(|b| *b == 0).collect();
+        let [subject, claim_hash, ..] = parts.as_slice() else {
+            return true;
+        };
+        match serde_json::from_slice::<TakePurgeRecord>(v) {
+            Ok(r) => {
+                rows.push(TakePurgeTombstone {
+                    subject: String::from_utf8_lossy(subject).into_owned(),
+                    claim_hash: String::from_utf8_lossy(claim_hash).into_owned(),
+                    request_id: r.request_id,
+                });
+                true
+            }
+            Err(e) => {
+                failed = Some(e);
+                false
+            }
+        }
+    })?;
+    match failed {
+        Some(e) => Err(StoreError::invalid(format!(
+            "take purges: corrupt record: {e}"
+        ))),
+        None => Ok(rows),
+    }
+}
+
 /// Whether the source has any take tombstone (`EXISTS (SELECT 1 FROM take_purges WHERE source_id = $1)`).
 pub(crate) fn has_take_purges(read: &dyn KvRead, source_id: &str) -> Result<bool> {
     let mut found = false;
@@ -146,7 +196,7 @@ pub(crate) fn refuse_purged_take(
     if !has_take_purges(read, &page.source_id)? {
         return Ok(());
     }
-    let hash = fact_fingerprint(claim);
+    let hash = WithdrawalMatcher::load(read)?.current(claim);
     for subject in ["*", page.slug.as_str()] {
         if read
             .get(&key(&[&page.source_id, subject, &hash]))?
@@ -215,9 +265,10 @@ impl Store {
             no_nul(op, &[("claim", &t.claim)])?;
         }
         let read = self.read()?;
+        let matcher = WithdrawalMatcher::load(&*read)?;
         let hashes: Vec<(i32, String)> = takes
             .iter()
-            .map(|t| (t.row_num, fact_fingerprint(&t.claim)))
+            .map(|t| (t.row_num, matcher.current(&t.claim)))
             .collect();
         let mut rows = BTreeSet::new();
         match subject {
@@ -243,6 +294,53 @@ impl Store {
             }
         }
         Ok(rows.into_iter().collect())
+    }
+
+    /// `deleteTakePurgesByRequests`: removes the source's take tombstones of these purge requests; how many.
+    pub fn delete_take_purges_by_requests(
+        &self,
+        source_id: &str,
+        request_ids: &[String],
+    ) -> Result<u64> {
+        let op = "deleteTakePurgesByRequests";
+        no_nul(op, &[("sourceId", source_id)])?;
+        let mut wanted = BTreeSet::new();
+        for id in request_ids {
+            if !is_uuid(id) {
+                return Err(StoreError::invalid(format!(
+                    "{op}: requestIds holds a value that is not a UUID"
+                )));
+            }
+            wanted.insert(id.to_lowercase());
+        }
+        self.write(|tx| {
+            let mut doomed = Vec::new();
+            let mut failed = None;
+            scan_prefix(&*tx, &key(&[source_id]), false, &mut |k, v| {
+                match serde_json::from_slice::<TakePurgeRecord>(v) {
+                    Ok(r) => {
+                        if r.request_id.as_ref().is_some_and(|id| wanted.contains(id)) {
+                            doomed.push(k.to_vec());
+                        }
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        return false;
+                    }
+                }
+                true
+            })?;
+            if let Some(e) = failed {
+                return Err(StoreError::invalid(format!(
+                    "{op}: corrupt take purge record: {e}"
+                )));
+            }
+            let count = doomed.len() as u64;
+            for k in doomed {
+                tx.delete(&k)?;
+            }
+            Ok(count)
+        })
     }
 
     /// `insertTakePurge`, either form: false when no tombstone was new.
@@ -293,10 +391,11 @@ impl Store {
         let request_id = request_uuid(op, &row.request_id)?;
         let purged_at_us = self.env.now_micros();
         self.write(|tx| {
+            let matcher = WithdrawalMatcher::load(&*tx)?;
             let hashes: BTreeSet<String> = match u64::try_from(row.page_id) {
                 Ok(page_id) => page_takes(&*tx, page_id)?
                     .iter()
-                    .map(|t| fact_fingerprint(&t.claim))
+                    .map(|t| matcher.current(&t.claim))
                     .collect(),
                 Err(_) => BTreeSet::new(),
             };

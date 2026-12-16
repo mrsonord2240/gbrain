@@ -48,6 +48,7 @@ import { colonSlugWindowsRefusal, isWindowsColonTarget } from './native-file-tar
 import { CALLER_CONTENT_OPERATIONS, publishesDatabaseOnly } from './page-prepare.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
 import { liveSearchable } from './searchable.ts';
+import { copyWriteAdvisoryMarkers, withLiveDanglingLinks } from './page-advisories.ts';
 import { ADMISSION_SOURCE_SQL, cachedPreadmitBrain, dropPreadmitCache, preadmitReads, preadmitRecheckFailed } from './preadmit-cache.ts';
 import { pipelined } from '../page-state/transactions.ts';
 import { EXISTING_PAGE_OPERATIONS, refuseLegacySpelling, storedWriteSlug } from './legacy-slug-put.ts';
@@ -65,6 +66,9 @@ import { assertPolicySlugWrite } from '../policy/admission.ts';
 import { assertRuleSlugWrite } from '../rules/admission.ts';
 import { assertActionSlugWrite } from '../ledger/admission.ts';
 import { extractIncrementalF6ForMutation } from '../facts/f6-incremental.ts';
+import type { PageSnapshot } from '../page-state/types.ts';
+import type { WorktreeBinding } from './ownership.ts';
+import { precheckUncommittedLocalEdit } from './uncommitted-precheck.ts';
 
 export async function requestPrincipalForContext(ctx: OperationContext): Promise<Principal> {
   // #5994: a failed-writes replay is admitted under the original writer.
@@ -195,10 +199,10 @@ async function resolveCaptureFile(ctx: OperationContext, sourceId: string, p: Re
   }
   const file = p.local_file;
   delete p.local_file;
-  const [source] = await ctx.engine.executeRaw<{ local_path: string | null }>('SELECT local_path FROM sources WHERE id=$1', [sourceId]);
+  const sourceLocalPath = await ctx.engine.readSourceLocalPath(sourceId);
   const binding = await getWorktreeBinding(ctx.engine, sourceId);
   let root = binding ? binding.owner_host_id === hostIdFor(ctx.engine) && binding.local_path ? join(binding.local_path, binding.relative_path) : null
-    : source?.local_path || (sourceId === 'default' ? await ctx.engine.getConfig('sync.repo_path') : null);
+    : sourceLocalPath || (sourceId === 'default' ? await ctx.engine.getConfig('sync.repo_path') : null);
   if (root && !isHostAbsolutePath(root)) root = null;
   let origin: string | null = null;
   try { if (root) origin = relative(realpathSync(root), realpathSync(file)); } catch { /* unreadable or absent root */ }
@@ -256,7 +260,7 @@ export interface PageBatchMember { id: string; index: number; size: number; requ
 export async function submitPageMutation(ctx: OperationContext,
   input: { operation: string; params: Record<string, unknown>; waitMs?: number; managedFileImport?: true; timelineSection?: TimelineSection; databaseOnly?: 'overwrite_restore' | 'detached' | 'private_derived' | 'no_repo_configured' | 'disabled_by_config';
     /** commit_page_upload: `params.body_ref` names the caller's sealed upload session (persistence/page-upload.ts). */
-    stagedBody?: true; unsourcedForkGuard?: true; serverComposed?: true }): Promise<Record<string, unknown>> {
+    stagedBody?: true; unsourcedForkGuard?: true; serverComposed?: true; includeDanglingLinks?: true }): Promise<Record<string, unknown>> {
   assertPersistenceAccepting(ctx.engine);
   // #6007: wait_ms is a reply deadline from arrival, never part of the write's identity.
   const arrived = performance.now();
@@ -270,35 +274,61 @@ export async function submitPageMutation(ctx: OperationContext,
   let prepared = await preparePageAdmission(cached ? { ...ctx, engine: cached } : ctx, { ...input, params });
   // A replay returns its stored receipt without the locked admission recheck, so it is authorized again uncached:
   // a writer revoked since the cache was filled is refused, as without the cache.
+  const isInternalPut = input.operation === 'put_page'
+    && (input.managedFileImport === true || Object.hasOwn(params, 'fence_repair') || typeof params.kind === 'string');
+  const finishSettled = async (settledRow: WriteRequest, replayed = false): Promise<Record<string, unknown>> => {
+    const searchable = await withLiveSearchable(ctx, throwIfHeld(pendingAwareResponse(ctx, settledRow), false));
+    if (!input.includeDanglingLinks) return searchable;
+    return withLiveDanglingLinks(ctx, settledRow, searchable, { internal: isInternalPut, replayed });
+  };
   if (prepared.prior && cached) prepared = await preparePageAdmission(ctx, { ...input, params });
-  if (prepared.prior) return withLiveSearchable(ctx, throwIfHeld(pendingAwareResponse(ctx, await waitForWrite(ctx.engine, prepared.prior, ctx.config, waitMs())), false));
+  if (prepared.prior) return finishSettled(await waitForWrite(ctx.engine, prepared.prior, ctx.config, waitMs()), true);
   const brainId = cached ? cachedPreadmitBrain(ctx.engine) : undefined;
   // Phase 4.4: the admission transaction runs on the warm single-write lane when it is free.
   // GST-1387: an explicit wait_ms also bounds the refresh-fence wait, so wait_ms 0 is refused at once, never held.
-  const admit = (admission: WriteAdmission) => withRefreshFenceBudget(() => onPersistenceLane(ctx.engine, transaction => admitWrite(ctx.engine, admission, undefined, transaction),
-    () => admitWrite(ctx.engine, admission)), wireWaitMs !== undefined ? waitMs() : undefined);
+  let replayedAtAdmit = false;
+  const admitHooks = { onReplay: () => { replayedAtAdmit = true; } };
+  const admit = (admission: WriteAdmission) => {
+    replayedAtAdmit = false;
+    return withRefreshFenceBudget(() => onPersistenceLane(ctx.engine, transaction => admitWrite(ctx.engine, admission, undefined, transaction, admitHooks),
+      () => admitWrite(ctx.engine, admission, undefined, undefined, admitHooks)), wireWaitMs !== undefined ? waitMs() : undefined);
+  };
+  if (!input.managedFileImport && prepared.precheck && prepared.admission.slug && prepared.admission.requestId) {
+    await precheckUncommittedLocalEdit(ctx.engine, {
+      operation: prepared.admission.operation,
+      sourceId: prepared.admission.sourceId,
+      sourceIncarnation: prepared.admission.sourceIncarnation,
+      slug: prepared.admission.slug,
+      principal: prepared.admission.principal,
+      requestId: prepared.admission.requestId,
+      snapshot: prepared.precheck.snapshot,
+      binding: prepared.precheck.binding,
+      remote: ctx.remote !== false,
+      expectedRevisionSet: typeof params.expected_revision === 'string',
+      remainingWaitMs: waitMs(),
+    });
+  }
   let row: WriteRequest;
   try { row = await admit(brainId ? { ...prepared.admission, brainId } : prepared.admission); }
   catch (error) {
     if (!cached || !preadmitRecheckFailed(error)) throw error;
     dropPreadmitCache(ctx.engine);
     prepared = await preparePageAdmission(ctx, { ...input, params: { ...params, request_id: prepared.admission.requestId } });
-    if (prepared.prior) return withLiveSearchable(ctx, throwIfHeld(pendingAwareResponse(ctx, await waitForWrite(ctx.engine, prepared.prior, ctx.config, waitMs())), false));
+    if (prepared.prior) return finishSettled(await waitForWrite(ctx.engine, prepared.prior, ctx.config, waitMs()), true);
     row = await admit(prepared.admission);
   }
   const settled = await waitForWrite(ctx.engine, row, ctx.config, waitMs());
-  const response = await withLiveSearchable(ctx, throwIfHeld(pendingAwareResponse(ctx, settled), false));
+  const response = await finishSettled(settled, replayedAtAdmit);
   emitFenceNotice(ctx, response, row.slug);
-  const isInternalPut = input.operation === 'put_page'
-    && (input.managedFileImport === true || Object.hasOwn(params, 'fence_repair') || typeof params.kind === 'string');
   if (!isInternalPut) {
     await extractIncrementalF6ForMutation(ctx, settled, {
       wireWaitMs,
       deadlineAtMs: wireWaitMs !== undefined ? arrivedEpochMs + wireWaitMs : undefined,
     });
   }
-  return { ...response, ...(prepared.typeWarning ? { type_warning: prepared.typeWarning } : {}), ...(prepared.slugAdvisory ? { slug_advisory: prepared.slugAdvisory } : {}),
+  const merged = { ...response, ...(prepared.typeWarning ? { type_warning: prepared.typeWarning } : {}), ...(prepared.slugAdvisory ? { slug_advisory: prepared.slugAdvisory } : {}),
     ...(prepared.secretsRedacted ? { secrets_redacted: prepared.secretsRedacted } : {}) };
+  return input.includeDanglingLinks ? copyWriteAdvisoryMarkers(ctx, response, merged) : merged;
 }
 
 /**
@@ -362,8 +392,7 @@ async function unquotedPutContent(engine: BrainEngine, sourceId: string, slug: s
   const unquoted = unquotedFrontmatter(content, bodyUnquoted, slug);
   const summarized = /, arguments omitted\]/.test(unquoted);
   if (!summarized && unquoted === content) return unquoted;
-  const [stored] = await engine.executeRaw<{ id: number | string; type: string | null; trust_tier: string | null; title: string | null; frontmatter: unknown; body_storage: string | null }>(
-    'SELECT id, type, trust_tier, title, frontmatter, body_storage FROM pages WHERE source_id = $1 AND slug = $2', [sourceId, slug]);
+  const stored = await engine.readStoredPageHead(sourceId, slug);
   let cachedBody: Awaited<ReturnType<typeof readStoredBody>> | undefined;
   const loadBody = async () => (cachedBody === undefined ? (cachedBody = await readStoredBody(engine, sourceId, slug)) : cachedBody);
   // Compared with the stored body's tool calls; a segmented page reads NULL inline columns, so its summarized round trip is refused.
@@ -382,7 +411,7 @@ async function unquotedPutContent(engine: BrainEngine, sourceId: string, slug: s
   }
   const body = await loadBody();
   const storedMeetingOwn = stored.type === 'meeting' && !quotesTier(stored.trust_tier)
-    && await isOperatorAuthoredMeetingEdition(engine, { pageId: Number(stored.id) },
+    && await isOperatorAuthoredMeetingEdition(engine, { sourceId, slug },
       { type: stored.type, frontmatter: stored.frontmatter, compiled_truth: body?.compiled_truth, timeline: body?.timeline, body_storage: stored.body_storage }, stored.trust_tier);
   if ((isQuotedPageType(stored.type) && !storedMeetingOwn) || quotesTier(stored.trust_tier)) return unquoted;
   // An owner-tier page (or verified operator-authored meeting note) keeps a fence naming it only when its stored body already holds one:
@@ -407,8 +436,8 @@ export async function preparePageAdmission(ctx: OperationContext,
     unsourcedForkGuard?: true;
     /** GST-4024: the page text is rebuilt by the server from the stored page; the operation screened the caller's own text (secrets.on_write). */
     serverComposed?: true }
-): Promise<{ prior: WriteRequest; admission?: undefined; typeWarning?: undefined; slugAdvisory?: undefined; secretsRedacted?: undefined }
-  | { prior?: undefined; admission: WriteAdmission; typeWarning: PageTypeWarning | null; slugAdvisory: string | null; secretsRedacted: SecretsRedacted | null }> {
+): Promise<{ prior: WriteRequest; admission?: undefined; typeWarning?: undefined; slugAdvisory?: undefined; secretsRedacted?: undefined; precheck?: undefined }
+  | { prior?: undefined; admission: WriteAdmission; typeWarning: PageTypeWarning | null; slugAdvisory: string | null; secretsRedacted: SecretsRedacted | null; precheck?: { snapshot: PageSnapshot | null; binding: WorktreeBinding | null } }> {
   // A body over the page ceiling can never be admitted: refuse it as a caller error before the journal
   // reserves intent bytes, so an oversized write never reads as retryable queue_capacity.
   const body = input.params.content;
@@ -423,6 +452,10 @@ export async function preparePageAdmission(ctx: OperationContext,
   // caller never sent, so only what its operation screened is screened.
   const screened = input.serverComposed ? { params: input.params, redacted: null } : screenWriteSecrets(ctx, input.operation, input.params);
   input = { ...input, params: screened.params };
+  if (input.operation === 'fast_import_head') {
+    throw new OperationError('invalid_params', 'fast_import_head is reserved for the trusted canonical owner.',
+      'Submit a normal page write; inline fast-import is admitted internally by the canonical owner.');
+  }
   if (input.operation === 'put_page' && ['kind', 'preview', 'backup_reference'].some(key => Object.hasOwn(input.params, key))) {
     if (ctx.remote !== false || input.managedFileImport !== true || !OWNER_FILE_INTENTS.has(String(input.params.kind)) ||
       ['preview', 'backup_reference'].some(key => Object.hasOwn(input.params, key))) {
@@ -454,9 +487,16 @@ export async function preparePageAdmission(ctx: OperationContext,
     throw new OperationError('invalid_params', 'keep_hidden_rows is reserved for trusted local ingestion.',
       'Drop keep_hidden_rows and submit the page without it; a remote put_page already keeps the rows its caller could not read.');
   }
+  if (Object.hasOwn(input.params, 'defer_embedding') && (input.operation !== 'put_page' || ctx.remote !== false || typeof input.params.defer_embedding !== 'boolean')) {
+    throw new OperationError('invalid_params', 'defer_embedding is reserved for trusted local imports.',
+      'Drop defer_embedding and submit the page without it; deferred embedding is reserved for local CLI imports.');
+  }
   const { page_batch: _forged, timeline_section: _section, [GUEST_NOTE_INTENT_KEY]: _guestNote, ...params } = screened.params;
   const p: Record<string, unknown> = { ...params, ...parseMutationPrecondition(params) };
   if (p.content_origin !== undefined) contentOriginTier(p.content_origin);
+  if (p.refuse_lowering !== undefined && typeof p.refuse_lowering !== 'boolean') {
+    throw new OperationError('invalid_params', 'refuse_lowering must be a boolean.', 'Pass refuse_lowering: true to refuse writes that would lower a page trust tier, or omit it.');
+  }
   if (input.batch) p.page_batch = { id: input.batch.id, index: input.batch.index, size: input.batch.size, ...(input.batch.repeats?.length ? { repeats: input.batch.repeats } : {}) };
   const requestId = input.batch ? input.batch.requestId : typeof p.request_id === 'string' ? p.request_id : randomUUID();
   const sourceId = pageMutationSource(ctx, p, input.operation);
@@ -586,13 +626,17 @@ export async function preparePageAdmission(ctx: OperationContext,
     ? suffixedSlugAdmission(ctx, slug, !!snapshot && !snapshot.page.deleted_at, input.operation) : null;
   // #5616: typed edit refusals before admission; publication repeats them on the locked snapshot.
   if (input.operation === 'edit_page') {
-    const { applyPageEdits, assertEditRevision, assertSegmentedEditFences, parseEditWithin, parsePageEdits } = await import('./page-edit.ts');
+    const { applyPageEdits, applyPageSectionEdit, assertEditRevision, assertSegmentedEditFences, parseEditTarget } = await import('./page-edit.ts');
     if (!snapshot || snapshot.page.deleted_at) throw new OperationError('page_not_found', `Page not found: ${slug}`, 'edit_page changes an existing page; create it with put_page.');
     assertEditRevision(snapshot.revision, p.expected_revision);
-    const within = parseEditWithin(p.within);
+    const target = parseEditTarget(p);
     // A segmented page is matched by its preparation, which streams the segments (spec 6.3): never read whole here.
-    if (!isSegmentedPage(snapshot.page)) applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, parsePageEdits(p.edits), within);
-    else { parsePageEdits(p.edits); await assertSegmentedEditFences(ctx.engine, snapshot.page, within, ctx.remote !== false); }
+    if (!isSegmentedPage(snapshot.page)) {
+      if (target.kind === 'edits') applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, target.edits, target.within);
+      else applyPageSectionEdit(snapshot.page, snapshot.tags, ctx.remote !== false, target.section);
+    } else {
+      await assertSegmentedEditFences(ctx.engine, snapshot.page, target.kind === 'edits' ? target.within : undefined, ctx.remote !== false);
+    }
   }
   // Wave B: an append names an existing page; its preconditions are checked when it is prepared, on the page it extends.
   if (input.operation === 'append_page' && (!snapshot || snapshot.page.deleted_at)) {
@@ -646,7 +690,9 @@ export async function preparePageAdmission(ctx: OperationContext,
     && !publishesDatabaseOnly(join(binding.local_path, binding.relative_path), slug, snapshot)) {
     throw colonSlugWindowsRefusal(slug, sourceId);
   }
-  return { typeWarning, slugAdvisory, secretsRedacted: screened.redacted, admission: { origin: ctx.admissionOrigin, principal, operation: input.operation, sourceId, sourceIncarnation: source.incarnation,
+  return { typeWarning, slugAdvisory, secretsRedacted: screened.redacted,
+    precheck: writeThrough ? { snapshot, binding: binding ?? null } : undefined,
+    admission: { origin: ctx.admissionOrigin, principal, operation: input.operation, sourceId, sourceIncarnation: source.incarnation,
     slug, pageId: snapshot?.page.id ?? null, requestId, clientRequestId: input.batch ? undefined : clientRequestIdOf(params.request_id), callerIntent, intent, authority,
     ...(input.operation === 'edit_page' ? { terminalReservation: receiptReservation({ intent, authority }, (await import('./page-edit.ts')).EDIT_PAGE_RECEIPT_RESERVE) } : {}),
     worktreeId: writeThrough ? binding?.worktree_id : null, topologyGeneration: writeThrough ? binding?.topology_generation : null, deferrable: true } };

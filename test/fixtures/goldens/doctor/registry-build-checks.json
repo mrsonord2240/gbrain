@@ -930,6 +930,10 @@
         "name": "unattended_maintenance"
       },
       {
+        "category": "ops",
+        "name": "brain_audience"
+      },
+      {
         "category": "brain",
         "name": "transcript_archive_freshness"
       },
@@ -1184,6 +1188,14 @@
       {
         "category": "brain",
         "name": "core_memory"
+      },
+      {
+        "category": "brain",
+        "name": "compiled_context_withdrawal_stale"
+      },
+      {
+        "category": "brain",
+        "name": "compiled_context_withdrawal_hygiene"
       },
       {
         "category": "ops",

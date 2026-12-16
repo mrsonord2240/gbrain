@@ -98,7 +98,7 @@ export const TARGETS: Record<string, HostSpecTarget> = {
       '(CODEX_HOME || ~/.codex)/config.toml — codex resolves CODEX_HOME as ' +
       'the config dir itself. Streamable-HTTP servers are configured with ' +
       '`url` plus an inline `http_headers = { Authorization = "Bearer <t>" }` ' +
-      'table or `bearer_token_env_var` — inline `bearer_token` was accepted ' +
+      'table, `http_headers_helper` (local command printing JSON headers; opt-in via gbrain connect helper mode), or `bearer_token_env_var` — inline `bearer_token` was accepted ' +
       'by 0.147.x but is REJECTED AT CONFIG LOAD by >=0.149 (#4574, bricking ' +
       'every codex session on the machine); the http_headers shape loads on ' +
       'both. The config parser uses deny-unknown-fields, so writers must emit ' +
@@ -206,6 +206,16 @@ export const CLAUDE_HOOK_SUBCOMMAND: Record<ClaudeHookEvent, string> = {
  * diverted to a file and NOT injected, so every producer budgets below this.
  */
 export const CLAUDE_HOOK_OUTPUT_CAP_CHARS = 10000;
+
+/**
+ * Local conservative cap on Codex `SessionStart` decoded `additionalContext`
+ * in UTF-8 bytes, aligned with Codex's documented ~2,500 approximate-token
+ * default (`ceil(UTF-8 bytes / 4)`, `APPROX_BYTES_PER_TOKEN = 4`;
+ * learn.chatgpt.com/docs/hooks, openai/codex#22861, openai/codex#34393).
+ * Provisional as of 2026-12-07 pending a live versioned Codex CLI probe;
+ * enforced client-side without adding unknown keys to Codex `hooks.json`.
+ */
+export const CODEX_HOOK_ADDITIONAL_CONTEXT_MAX_BYTES = 10000;
 
 /**
  * Default per-event `timeout` (SECONDS — the settings-file unit) written by

@@ -22,7 +22,7 @@ import { detectAddonTarget } from '../src/core/rust-engine/addon-target.ts';
 import { openRustStore } from '../src/core/rust-engine/store.ts';
 import { LATEST_SCHEMA_VERSION } from '../src/core/schema-migrations/latest.generated.ts';
 import { readPiece, RowTooLarge, runPieceSeed, SeedStop, type PieceSeedOptions, type PieceTarget } from '../src/shadow/seed-pieces.ts';
-import { progressShapeError, readSeedIncomplete, readSeedProgress, seedPartialView, seedProgressPath } from '../src/shadow/seed-progress.ts';
+import { progressShapeError, readSeedIncomplete, readSeedProgress, seedPartialView, seedProgressPath, writeSeedProgress } from '../src/shadow/seed-progress.ts';
 import { readSeedRecord } from '../src/shadow/seed.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { fillSeedFixture, primaryDigests } from './helpers/shadow-seed-fixture.ts';
@@ -108,6 +108,42 @@ function counters(r: Awaited<ReturnType<typeof seedOnce>>['record']) {
 }
 
 describe('piece seed', () => {
+  withAddon('an old progress file without fingerprint context is refused without importing rows', async () => {
+    await fillMany();
+    const dir = tempDir();
+    class Crash extends Error {}
+    await expect(seedOnce(dir, { seedId: 'seed-progress-context', faults: { afterImport: () => { throw new Crash('stop'); } } })).rejects.toBeInstanceOf(Crash);
+    const read = readSeedProgress(dir, null, { keep: true });
+    if (read.kind !== 'ok') throw new Error('expected progress');
+    const old = { ...read.progress } as Record<string, unknown>;
+    delete old.fingerprint_context;
+    writeFileSync(seedProgressPath(dir), JSON.stringify(old), { mode: 0o600 });
+    const store = await open(dir);
+    try {
+      const error = await runPieceSeed(primary, store, opts(dir, { seedId: 'seed-progress-context' })).catch(e => e);
+      expect(error).toMatchObject({ code: 'seed_progress_corrupt', reason: 'damaged' });
+    } finally {
+      await store.close();
+    }
+  });
+
+  withAddon('a changed fingerprint context refuses a resume before importing rows', async () => {
+    await fillMany();
+    const dir = tempDir();
+    class Crash extends Error {}
+    await expect(seedOnce(dir, { seedId: 'seed-context-mismatch', faults: { afterImport: () => { throw new Crash('stop'); } } })).rejects.toBeInstanceOf(Crash);
+    const read = readSeedProgress(dir, null, { keep: true });
+    if (read.kind !== 'ok') throw new Error('expected progress');
+    writeSeedProgress(dir, { ...read.progress, fingerprint_context: 'en-us-v1' });
+    const store = await open(dir);
+    try {
+      const error = await runPieceSeed(primary, store, opts(dir, { seedId: 'seed-context-mismatch' })).catch(e => e);
+      expect(error).toMatchObject({ code: 'seed_progress_mismatch', reason: 'fingerprint_context_changed' });
+    } finally {
+      await store.close();
+    }
+  });
+
   withAddon('a piece seed finishes, writes nothing to the primary and removes its progress and marker', async () => {
     await fillMany();
     const before = await primaryDigests(primary);
@@ -230,7 +266,7 @@ describe('piece seed', () => {
   });
 });
 
-/** Rows that make the store skip (config equal to its defaults), drop (a retired chunk, a different config version) and lose a value (an undated fact). */
+/** Rows that make the store skip (config equal to its defaults), drop (a retired chunk, a different config version) and lose a value (an emotional weight with no touch time), plus undated facts, which seed undated. */
 async function fillLossy(): Promise<void> {
   await fillMany(12);
   // A fresh brain's config: the store already holds this schema version, so that row is skipped.
@@ -241,6 +277,7 @@ async function fillLossy(): Promise<void> {
     await primary.insertFact({ fact: `undated fact ${i}`, entity_slug: 'people/alice-example', source: 'mcp:remember' }, { source_id: 'default' });
   }
   await primary.executeRaw(`UPDATE facts SET valid_from = NULL`);
+  await primary.executeRaw(`UPDATE pages SET emotional_weight = 0.5, salience_touched_at = NULL WHERE slug = 'notes/note-003'`);
   for (const n of [0, 1, 2]) {
     await primary.upsertChunks(`notes/note-00${n}`, [
       { chunk_index: 0, chunk_text: `chunk a ${n}`, chunk_source: 'compiled_truth' },
@@ -253,7 +290,11 @@ async function fillLossy(): Promise<void> {
 async function scratch() {
   const d = tempDir();
   const s = await openRustStore(await rustAddon(), join(d, 'store'));
-  return { importRelation: s.importRelation.bind(s), close: async () => { await s.close(); rmSync(d, { recursive: true, force: true }); } };
+  return {
+    configureSeedFingerprintContext: s.configureSeedFingerprintContext.bind(s),
+    importRelation: s.importRelation.bind(s),
+    close: async () => { await s.close(); rmSync(d, { recursive: true, force: true }); },
+  };
 }
 
 describe('crash accounting', () => {
@@ -277,7 +318,9 @@ describe('crash accounting', () => {
     const one = await seedOnce(tempDir(), { seedId: 'seed-lossy', scratchStore: scratch });
     expect(one.record.relations.config!.skipped).toBeGreaterThan(0);
     expect(one.record.relations.content_chunks!.dropped).toBeGreaterThan(0);
-    expect(one.record.losses.values.fact_unknown_event_date).toBeGreaterThan(0);
+    // An undated fact seeds undated, as Postgres keeps it (no loss); a weight with no touch time is the value loss.
+    expect(one.record.losses.values.fact_unknown_event_date).toBeUndefined();
+    expect(one.record.losses.values.emotional_weight_without_touch).toBeGreaterThan(0);
     expect(counters(res.record)).toEqual(counters(one.record));
     expect(res.record.losses.values).toEqual(one.record.losses.values);
     expect(res.digests).toEqual(one.digests);
@@ -491,6 +534,88 @@ describe('readPiece', () => {
     expect(readSeedProgress(dir, null, { keep: true }).kind).toBe('ok');
     expect((await seedOnce(dir, { seedId: 'seed-wide' })).record.relations.pages!.rows_read).toBe(5);
   });
+
+  withAddon('a ledger array with a NULL element stops the seed by name, and its repair changes only that one revision', async () => {
+    await fillMany(2);
+    const [page] = await primary.executeRaw<{ id: number }>(`SELECT id FROM pages WHERE slug = 'notes/note-001'`);
+    const id = Number(page!.id);
+    // Two revisions of one page (the ledger key is source_id, page_id, content_hash, extractor_version); only hash-1 holds a NULL element.
+    await primary.executeRaw(
+      `INSERT INTO chronicle_page_state (source_id, page_id, content_hash, extractor_version, slug, state, trigger, cost_attempts)
+       VALUES ('default', ${id}, 'hash-1', 1, 'notes/note-001', 'failed', 'backfill', '{1,NULL}'),
+              ('default', ${id}, 'hash-0', 1, 'notes/note-001', 'failed', 'backfill', '{1,2}')`);
+    const dir = tempDir();
+    const err = await seedOnce(dir, { seedId: 'seed-null' }).catch(e => e);
+    expect(err).toBeInstanceOf(SeedStop);
+    const stop = err as SeedStop;
+    expect(stop.code).toBe('seed_import_failed');
+    expect(stop.reason).toBe('null_array_element');
+    expect(readSeedProgress(dir, null, { keep: true }).kind).toBe('ok');
+    // The suggested repair, run as given, touches the refused revision and no other.
+    const repair = /UPDATE [^;]+;/.exec(stop.fix ?? '')?.[0];
+    const touched = await primary.executeRaw<{ content_hash: string }>(`${repair!.slice(0, -1)} RETURNING content_hash`);
+    expect(touched.map(r => r.content_hash)).toEqual(['hash-1']);
+    expect(repair).toBe(`UPDATE chronicle_page_state SET cost_attempts = array_remove(cost_attempts, NULL) WHERE source_id = 'default' AND page_id = ${id} AND content_hash = 'hash-1' AND extractor_version = 1;`);
+    expect(stop.message).toBe(`seed refused: NULL element in array column: chronicle_page_state.cost_attempts of source_id default, page_id ${id}, content_hash hash-1, extractor_version 1 on the brain database; the cursor did not move`);
+    const rows = await primary.executeRaw<{ content_hash: string; cost_attempts: unknown }>(
+      `SELECT content_hash, cost_attempts::text AS cost_attempts FROM chronicle_page_state WHERE page_id = ${id} ORDER BY content_hash`);
+    expect(rows).toEqual([{ content_hash: 'hash-0', cost_attempts: '{1,2}' }, { content_hash: 'hash-1', cost_attempts: '{1}' }]);
+    expect((await seedOnce(dir, { seedId: 'seed-null' })).record.relations.chronicle_page_state!.imported).toBe(2);
+  });
+
+  for (const [shape, value] of [['multidimensional', '{{1,NULL},{2,3}}'], ['explicitly bounded', '[0:1]={1,NULL}']] as const) {
+    withAddon(`a ${shape} ledger array with a NULL element stops the seed by name and asks for a hand edit, with no SQL`, async () => {
+      await fillMany(2);
+      const [page] = await primary.executeRaw<{ id: number }>(`SELECT id FROM pages WHERE slug = 'notes/note-001'`);
+      const id = Number(page!.id);
+      await primary.executeRaw(
+        `INSERT INTO chronicle_page_state (source_id, page_id, content_hash, extractor_version, slug, state, trigger, cost_attempts)
+         VALUES ('default', ${id}, 'hash-1', 1, 'notes/note-001', 'failed', 'backfill', '${value}')`);
+      const dir = tempDir();
+      const err = await seedOnce(dir, { seedId: 'seed-null-shaped' }).catch(e => e);
+      expect(err).toBeInstanceOf(SeedStop);
+      const stop = err as SeedStop;
+      expect(stop.code).toBe('seed_import_failed');
+      expect(stop.reason).toBe('null_array_element');
+      expect(stop.message).toBe(`seed refused: NULL element in array column: chronicle_page_state.cost_attempts of source_id default, page_id ${id}, content_hash hash-1, extractor_version 1 (a multidimensional or explicitly bounded array) on the brain database; the cursor did not move`);
+      expect(stop.fix).toContain(`edit that one row by hand on the brain database (source_id 'default', page_id ${id}, content_hash 'hash-1', extractor_version 1)`);
+      expect(stop.fix).toContain('so cost_attempts is a flat array (one dimension, no [lo:hi]= bounds) with no NULL element');
+      expect(stop.fix).not.toContain('array_remove');
+      expect(stop.fix).not.toContain('UPDATE');
+      expect(readSeedProgress(dir, null, { keep: true }).kind).toBe('ok');
+      await primary.executeRaw(`UPDATE chronicle_page_state SET cost_attempts = '{1}' WHERE source_id = 'default' AND page_id = ${id} AND content_hash = 'hash-1' AND extractor_version = 1`);
+      expect((await seedOnce(dir, { seedId: 'seed-null-shaped' })).record.relations.chronicle_page_state!.imported).toBe(1);
+    });
+  }
+
+  // A content_hash the seed does not quote (a quote, backslash or apostrophe; over 256 characters) keeps the named stop
+  // and its row key, and the fix is a hand edit with no SQL, never the generic store_error.
+  for (const [what, hashSql, value, shaped] of [
+    ['a quote, a backslash and an apostrophe', `'it''s "odd" \\ hash'`, '{1,NULL}', false],
+    ['300 characters', `repeat('h', 300)`, '{{1,NULL},{2,3}}', true],
+  ] as const) {
+    withAddon(`a ledger array with a NULL element whose content_hash holds ${what} still stops by name and asks for a hand edit`, async () => {
+      await fillMany(2);
+      const [page] = await primary.executeRaw<{ id: number }>(`SELECT id FROM pages WHERE slug = 'notes/note-001'`);
+      const id = Number(page!.id);
+      await primary.executeRaw(
+        `INSERT INTO chronicle_page_state (source_id, page_id, content_hash, extractor_version, slug, state, trigger, cost_attempts)
+         VALUES ('default', ${id}, ${hashSql}, 3, 'notes/note-001', 'failed', 'backfill', '${value}')`);
+      const dir = tempDir();
+      const err = await seedOnce(dir, { seedId: 'seed-null-unquoted' }).catch(e => e);
+      expect(err).toBeInstanceOf(SeedStop);
+      const stop = err as SeedStop;
+      expect(stop.code).toBe('seed_import_failed');
+      expect(stop.reason).toBe('null_array_element');
+      expect(stop.message).toBe(`seed refused: NULL element in array column: chronicle_page_state.cost_attempts of source_id default, page_id ${id}, a content_hash the seed does not quote, extractor_version 3${shaped ? ' (a multidimensional or explicitly bounded array)' : ''} on the brain database; the cursor did not move`);
+      expect(stop.fix).toContain(`find the one revision of page_id ${id}, extractor_version 3, in source_id 'default' whose cost_attempts holds a NULL element and edit that row by hand on the brain database so cost_attempts is a flat array (one dimension, no [lo:hi]= bounds) with no NULL element`);
+      expect(stop.fix).not.toContain('array_remove');
+      expect(stop.fix).not.toContain('UPDATE');
+      expect(readSeedProgress(dir, null, { keep: true }).kind).toBe('ok');
+      await primary.executeRaw(`UPDATE chronicle_page_state SET cost_attempts = '{1}' WHERE source_id = 'default' AND page_id = ${id} AND content_hash = ${hashSql} AND extractor_version = 3`);
+      expect((await seedOnce(dir, { seedId: 'seed-null-unquoted' })).record.relations.chronicle_page_state!.imported).toBe(1);
+    });
+  }
 });
 
 describe('the cancel confirmation is bounded', () => {
@@ -577,7 +702,7 @@ describe('preflight probes and read-only progress reads', () => {
   test('a progress file whose intent holds the sort key of a long config key (2,050 characters) is still valid', () => {
     const arity = new Map([['config', 1]]);
     const progress = {
-      version: 1, seed_id: 'seed-x', started_at: '2026-11-29T00:00:00.000Z', primary_engine: 'pglite',
+      version: 2, seed_id: 'seed-x', started_at: '2026-11-29T00:00:00.000Z', primary_engine: 'pglite', fingerprint_context: 'native-v1',
       binding: { store: { dev: '1', ino: '2' }, primary: { brain: 'host' }, compat: 'c' },
       relations: {}, values: {}, deferred: {}, uncertain: [],
       intent: { relation: 'config', call: 1, rows: 1, last_key: ['k'.repeat(2050)], cursor_before: null, first_sort: 'ab'.repeat(2050) },

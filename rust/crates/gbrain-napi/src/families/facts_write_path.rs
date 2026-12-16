@@ -1,7 +1,7 @@
 //! The facts write-path, repair and fence-cycle reads and the fence adoption write: `listLivePageTitles`,
 //! `listPageAliasNames`, `listCaptureDuplicateCandidates`, `computeFactFingerprints`, `listOversizedStaleFacts`,
-//! `listLivePersonTitles`, `listFenceRowClaims`, `adoptFactIntoFence`, `readSourceCheckoutPath`, `listPageStates` and
-//! `countSegmentedVersionsOfPage`.
+//! `listLivePersonTitles`, `listLiveEntityPages`, `listFenceRowClaims`, `adoptFactIntoFence`, `readSourceCheckoutPath`, `listPageStates`,
+//! `countSegmentedVersionsOfPage` and `lockAgentWritebackSetting`.
 //!
 //! One `#[napi] impl Brain` block; each method runs one `gbrain_store::facts::write_path` call on the pool through
 //! `Brain::run` and resolves plain JSON. The TypeScript members are src/core/rust-engine/store-members/facts-write-path.ts.
@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::store_binding::{Brain, required};
 use gbrain_store::facts::write_path::{
-    AdoptFactArgs, CaptureDuplicateArgs, OversizedStaleArgs, PageSlugArgs, SourceSlugsArgs,
+    AdoptFactArgs, CaptureDuplicateArgs, EntityPagesArgs, OversizedStaleArgs, PageSlugArgs,
+    SourceSlugsArgs,
 };
 
 #[napi]
@@ -80,6 +81,19 @@ impl Brain {
         self.run(env, move |s| {
             let a: SourceSlugsArgs = required(args, "listLivePersonTitles args")?;
             s.list_live_person_titles(&a)
+        })
+    }
+
+    /// `listLiveEntityPages(args)`: resolves `[{ slug, title, type, world_readable }]`.
+    #[napi]
+    pub fn list_live_entity_pages<'env>(
+        &self,
+        env: &'env Env,
+        args: Value,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let a: EntityPagesArgs = required(args, "listLiveEntityPages args")?;
+            s.list_live_entity_pages(&a)
         })
     }
 
@@ -158,5 +172,20 @@ impl Brain {
         source_id: String,
     ) -> napi::Result<Object<'env>> {
         self.run(env, move |s| s.read_source_checkout_path(&source_id))
+    }
+
+    /// `lockAgentWritebackSetting(key)`: resolves once the setting's changes are serialized. The store's single
+    /// write transaction is that serialization, so the member only validates the key (the store note names the
+    /// guarantee the TypeScript `lockSourceShared` adapter documents).
+    #[napi]
+    pub fn lock_agent_writeback_setting<'env>(
+        &self,
+        env: &'env Env,
+        key: Value,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let key: String = required(key, "lockAgentWritebackSetting key")?;
+            s.lock_agent_writeback_setting(&key)
+        })
     }
 }

@@ -672,6 +672,93 @@ two flags and requires the same stdout, stderr and exit code from a fixed set
 of commands on a temporary PGLite brain; only clock, ids and timings are
 masked. Installs through `bun install -g` run the source and are unaffected.
 
+### Offline ML-DSA-65 release signing & key-pinning runbook
+
+`.github/workflows/release.yml` generates a canonical sorted `SHA256SUMS`
+manifest covering all nine release assets in its isolated `sign` job (running in
+the `release-signing` GitHub environment with `contents: read`, no `id-token`,
+and no `bun install`), signs it with Bun 1.4.4's built-in FIPS 204 `ML-DSA-65`
+(`scripts/release-sign-mldsa65.ts`), verifies the signature against
+`src/core/release-mldsa65-keyring.json` before upload, and publishes
+`SHA256SUMS` and `SHA256SUMS.mldsa65.sig` alongside Sigstore build provenance.
+Standalone binaries verify `SHA256SUMS` + `SHA256SUMS.mldsa65.sig` offline in
+`src/core/binary-self-update.ts` before unpacking, `chmod +x`, or swapping.
+
+**Rollout & 1-step secret provisioning (zero downtime):**
+
+1. **Generate the keypair locally** (the private key is written with mode `0600`
+   and never printed to stdout):
+   ```bash
+   bun scripts/release-keygen-mldsa65.ts \
+     --out-private ~/.secrets/gbrain-release-mldsa65.pem \
+     --key-id gbrain-release-2026-01 \
+     --not-before <next-release-version>
+   ```
+2. **Create the `release-signing` GitHub environment restricted to `master`**
+   (Settings → Environments → `release-signing` → Deployment branches: Selected
+   branches → `master`) and upload the private key secret:
+   ```bash
+   gh secret set GBRAIN_RELEASE_MLDSA65_PRIVATE_KEY \
+     --repo garrytan/gbrain \
+     --env release-signing < ~/.secrets/gbrain-release-mldsa65.pem
+   ```
+   (Staging the secret before pinning the public key is safe: while
+   `src/core/release-mldsa65-keyring.json` has no `active` keys and
+   `vars.GBRAIN_REQUIRE_MLDSA65_SIGNING` is not `true`, releases continue to
+   publish `SHA256SUMS` unsigned without failing.)
+3. **Pin the printed public key entry** in `src/core/release-mldsa65-keyring.json`
+   (setting `enforcedFromVersion` to the next release version — mandatory
+   whenever one or more keys are pinned — and adding the `active` key object)
+   in a follow-up PR. Once that PR lands, CI fails closed if
+   `GBRAIN_RELEASE_MLDSA65_PRIVATE_KEY` is missing or mismatches the pinned
+   key, and new binaries require offline ML-DSA-65 verification for all releases
+   at or above `enforcedFromVersion` while retaining Sigstore fallback for
+   historical pre-enforcement tags.
+
+**Key rotation & emergency revocation:**
+
+- **Planned rotation without stranding offline or `stable` clients
+  (offline key endorsement + dual-signed overlap):**
+  1. Generate `K2` with an offline ML-DSA-65 endorsement signed by `K1`
+     (`bun scripts/release-keygen-mldsa65.ts --out-private <k2.pem> --key-id <k2-id> --not-before <v> --endorse-with <k1.pem> --endorse-issuer-key-id <k1-id>`),
+     add `K2` (`status: "active"`) and the public `key_endorsement` into
+     `src/core/release-mldsa65-keyring.json` (`endorsements` array), and mark
+     `K1` as `status: "retiring"` with `notAfterVersion` covering the overlap
+     window (at least one promoted `stable` release, never alpha-only).
+  2. In the `release-signing` environment, set
+     `GBRAIN_RELEASE_MLDSA65_PRIVATE_KEY` to `K2` and optionally set
+     `GBRAIN_RELEASE_MLDSA65_ADDITIONAL_PRIVATE_KEY` to `K1` (with optional
+     `vars.GBRAIN_RELEASE_MLDSA65_KEY_ID` /
+     `vars.GBRAIN_RELEASE_MLDSA65_ADDITIONAL_KEY_ID`). CI embeds the public
+     `key_endorsements` chain in `SHA256SUMS.mldsa65.sig`, fails closed if an
+     explicitly configured co-signer is missing or if a `K1`-only client would
+     reject the release, and lets even long-offline clients bridge from `K1` to
+     `K2` in a single verified offline hop after the overlap window closes.
+  3. Once the overlap window ends past `K1.notAfterVersion` (including promoted
+     `stable` releases), clear `GBRAIN_RELEASE_MLDSA65_ADDITIONAL_PRIVATE_KEY`
+     (and `GBRAIN_RELEASE_MLDSA65_ADDITIONAL_KEY_ID`); keep the public `K1 -> K2`
+     endorsement in `endorsements` while `K1` clients remain supported.
+- **Revoke a compromised key:** change its `status` to `"revoked"` in
+  `src/core/release-mldsa65-keyring.json` and remove any `endorsements` entries
+  referencing it (keep the key entry itself so clients return `pq_key_revoked`
+  unambiguously by both `key_id` and SPKI digest). Because `enforcedFromVersion`
+  is mandatory whenever keys are pinned, revoking the last active key always
+  fails release publication closed until a replacement active key is pinned and
+  provisioned. Clients pinned only to a revoked key intentionally fail closed
+  (`pq_key_unknown` / `pq_key_revoked`) and recover by reinstalling via
+  `scripts/install.sh` or `bun install -g github:garrytan/gbrain#stable`.
+
+**Scope boundary:** the ML-DSA-65 signature and Sigstore build-provenance
+attestation both authenticate built release artifacts against the release tag;
+moving channel discovery pointers (`latest-stable` via HTTPS `VERSION` and
+`stable` via Git refs + HTTPS promotion evidence) and initial shell downloads
+via `scripts/install.sh` are not Sigstore-attested promotions. Once a running
+binary enforces ML-DSA-65, self-update refuses unauthenticated rollbacks across
+the enforcement floor to unsigned pre-enforcement binaries
+(`pq_signature_missing`), alpha self-updates skip downgrades when already
+running a newer build (`already_newer`), and an interprocess lock prevents
+concurrent updaters from clobbering a newer binary (`concurrent_newer`).
+
 ### Release CI gate
 
 The `ci-gate` job (`scripts/release-gate.ts`) holds build, publication and the
@@ -715,8 +802,28 @@ succeed on the release commit.
 
 ### The `latest-stable` tag
 
-The **final step of the release job** force-advances the `latest-stable` tag to
-the gated release commit (`git push origin "+${RELEASE_SHA}:refs/tags/latest-stable"`).
+The **final step of the release job** runs `scripts/release-pointer-guard.ts`
+before moving `latest-stable` to the gated release commit with a conditional
+lease (`git push --force-with-lease="refs/tags/latest-stable:<observed-oid>" origin "${RELEASE_SHA}:refs/tags/latest-stable"`).
+The template and plugin jobs repeat the check and push with
+`--force-with-lease` against their own observed raw ref OID, even on a
+failed-jobs-only retry. Each job verifies the gated release commit's `VERSION`
+through the API and builds its floor from `latest-stable`, `stable`, and the
+target distribution branch's published version (`codex-plugin` or
+`$TEMPLATE_REPO:main`), so a missing or rolled-back `latest-stable` tag still
+cannot let an older repair overwrite newer distribution branches. An explicit
+must-be-absent lease (`<ref>:`) is emitted only during verified bootstrap; any
+intervening ref update, API error, unreadable version, or commit-subject vs
+manifest/stamp mismatch fails closed with no unconditional fallback or blind
+retry (repair the branch head or re-run failed jobs once resolved; if the
+`release` job fails after assets upload, manually advance `latest-stable` only
+after checking the live floor and note that dependent template, plugin, and soak
+jobs were skipped). GitHub Actions re-runs (including failed-jobs-only re-runs)
+execute the workflow revision from the original release commit, so releases cut
+before this guard landed still run the older unconditional pushes and must be
+repaired with an asset-only `gh release upload` instead of re-running the
+workflow.
+
 `latest-stable` is the alpha channel's ref: the alpha update check follows it,
 and so does anyone who pins it by hand. New users start on the `stable` tag
 instead ([Stable channel promotion](#stable-channel-promotion)): the README paste
@@ -729,11 +836,15 @@ entry docs pinned to `INSTALL_REF` and refuse `latest-stable` there.
 
 Because it moves ONLY after binaries + provenance attestation have fully
 published, a half-built release never advances it. If the tag-advance step
-alone fails, re-advance by hand (a full workflow re-run would skip — the
-release already exists with all assets):
+alone fails, re-advance by hand only after verifying the release is still
+at or above the live floor (a full workflow re-run skips complete releases).
+Prefer a conditional `--force-with-lease` push using the current raw OID from
+`git ls-remote origin refs/tags/latest-stable` (matching the workflow; unlike
+the automated step, a bare `+` refspec is an unconditional manual override
+that bypasses the lease check):
 
 ```bash
-git push origin "+refs/tags/v<VERSION>^{commit}:refs/tags/latest-stable"
+git push --force-with-lease="refs/tags/latest-stable:<observed-oid>" origin "refs/tags/v<VERSION>^{commit}:refs/tags/latest-stable"
 ```
 
 ### Which release GitHub calls Latest
@@ -845,7 +956,8 @@ gh workflow run promote-stable.yml -f version=<VERSION> \
   refused. The one exception is the scheduled daily check below.
 - **Soak run.** The run must belong to this repository, be completed with
   conclusion `success`, and run the workflow file named by the
-  `STABLE_SOAK_WORKFLOW` repository variable (Settings → Secrets and
+  `STABLE_SOAK_WORKFLOW` repository variable (`production-soak.yml`, not the
+  `production-soak-schedule.yml` scheduler; Settings → Secrets and
   variables → Actions → Variables; a bare file name like `soak.yml` or the
   full `.github/workflows/soak.yml` path). With the variable unset, every
   promotion is refused.
@@ -1028,8 +1140,17 @@ and keeps stable between one day and one week behind what matters:
 <a id="search-speed-gate"></a>
 ### Search speed gate
 
-Every release gets the production soak on its tag: `release.yml`'s `soak` job
-dispatches `production-soak.yml` right after it publishes. After each cell's
+Releases carrying an `important:` changelog fragment or an unpromoted merged
+`stable:important` PR get an immediate production soak on their tag from
+`release.yml`'s `soak` job right after publication; routine batch releases are
+soaked once a day at 22:17 UTC by `production-soak-schedule.yml` (which
+dispatches the newest unsoaked release tag newer than `stable`, 7 hours before
+`stable-daily.yml`). Before skipping a tag, `production-soak-schedule.yml`
+verifies full 2-cell soak shape and promotion gates from uploaded scoreboards,
+ignores non-production/1-cell smoke runs (passing or failing), fails closed if
+run evidence cannot be read, and exits non-zero when the newest completed
+release-tag production soak failed or timed out so `nightly-watch.yml` (which
+watches `Production soak schedule`) tracks the incident. After each cell's
 soak, `scripts/bench/production-soak/search-gate.ts` measures warm search on
 that cell's 600,000-page brain the way a remote MCP caller sees it:
 
@@ -1077,22 +1198,31 @@ An overridden run never serves as the next release's baseline. To compare two
 builds on one loaded brain, run the script again with `--repo <other
 checkout>`.
 
-Cost: each release now gets its own soak, about 9.5 hours of Ubicloud
-standard-16 time (about $6 at $0.010 a minute), so the daily cost is $6 times
-the releases cut that day, and soaks on consecutive tags run at the same time.
-Before this, a soak was dispatched by hand on nearly every release. The gate
-itself adds about 10 to 15 minutes per cell, about $0.30.
+Cost: `production-soak-schedule.yml` and `production-soak.yml`'s `plan` job
+run on `ubuntu-latest`, and each soak cell runs on
+`ubicloud-standard-16-ubuntu-2404` (16 vCPU, 64 GB RAM, required so warm search
+on the 601k-page Postgres brain stays at 1.5–1.6 s p95 instead of 3.2–4.2 s on
+`standard-8`), once a day for the newest unsoaked release plus immediately on
+releases carrying an `important:` fragment or unpromoted `stable:important` PR
+(about $6 per soak across both cells at $0.010 per cell-minute, down from ~$6 per
+release x 4+ releases/day). The gate itself adds about 10 to 15 minutes per
+cell.
 
 ### The `publish-template` job
 
-After the release job, a `publish-template` job force-pushes the rendered
+After the release job, a `publish-template` job updates the rendered
 agent-workspace template repo (the GitHub "Use this template" door,
 `vars.TEMPLATE_REPO`, default `garrytan/gbrain-agent-template`) from CI only —
 no human pushes it by hand, so what adopters clone is exactly what this repo
-reviewed. It is guarded three ways: the release above fully published; the
-vendored tree `templates/bootstrap/template-repo/` exists (skip, never fail,
-if not); and the `TEMPLATE_REPO_PAT` secret is configured (skip if not).
-Before pushing, it regenerates the template tree
+reviewed — using a conditional `--force-with-lease` push against the observed
+`refs/heads/main` OID (must-be-absent only during verified bootstrap). It is
+guarded four ways: the release above fully published; the vendored tree
+`templates/bootstrap/template-repo/` exists (skip, never fail, if not); the
+`TEMPLATE_REPO_PAT` secret is configured (skip if not); and `pointer-gate`
+(`scripts/release-pointer-guard.ts`) confirms the release is at or above
+`max(latest-stable, stable, $TEMPLATE_REPO:main)` (skipping older repairs and
+failing closed on API, unreadable-version, or commit-subject/stamp mismatch
+errors). Before pushing, it regenerates the template tree
 (`bun run scripts/generate-template-repo.ts`) and byte-diffs it against the
 vendored copy — a mismatch fails the job; regenerate + commit the vendored
 tree (`scripts/check-bootstrap-templates.sh` runs the same diff offline in
@@ -1127,6 +1257,14 @@ Invariants:
   (tag but no release, or missing assets) is completed on re-run. Racing
   master pushes queue via the `release` concurrency group — a skipped
   intermediate version is fine, latest is what matters.
+- **Repairs never rewind release pointers.** For releases on workflows carrying
+  `scripts/release-pointer-guard.ts`, retrying an incomplete older release
+  repairs its `v<VERSION>` assets but skips `latest-stable`,
+  `template-repo:main` and `codex-plugin` when the release is older than
+  `max(latest-stable, stable, destination-branch)`, and every moving-pointer
+  push is gated with `--force-with-lease` against its observed raw ref OID
+  (must-be-absent only for verified bootstrap). Older pre-guard releases must
+  use an asset-only `gh release upload` instead of a workflow re-run.
 - **Historical tags are never rewritten.** Old 3-segment versions keep their
   history; every new 4-segment `VERSION` mints a fresh tag.
 - **Permissions stay scoped.** `contents: write` lives on the release job
@@ -1154,35 +1292,43 @@ to see what's actually in the PR before writing the body.
 ## Community PR wave process
 
 Fix waves built from outside PR lists ended on 2026-11-01. Each outside PR is
-now triaged when it arrives, under the rules contributors see in
+now triaged promptly when it arrives, under the stewardship model in
 [CONTRIBUTING.md](../CONTRIBUTING.md#how-an-outside-pull-request-is-handled):
-documentation people read may be merged as it is after a text read of every
-link, command and install step; a small, plainly correct fix in an open area
-(about 40 lines or fewer, not counting tests) gets the `small-fix` label and
-goes into the daily small-fix batch with credit, with a target of landing
-within 48 hours of the label; anything else is read as a report and rebuilt only when it has
-proof and matters. Outside code is never checked out, run or merged. A rebuild
-PR lists the outside PR on a `Supersedes #N` line so the
-[closeout](#fix-wave-closeout) closes it with a link. The steps below are the
-older batch procedure; steps 4 to 7 still apply to any rebuild PR.
+responsiveness is open and the code supply chain is closed. External PRs are
+read as text only and welcomed as high-signal repros, reference implementations,
+and design proposals—never checked out, run, cherry-picked, or directly merged
+into `master`. Accepted code fixes are re-implemented from scratch on current
+`master` through the full test, evaluation, security, and signed-release
+pipeline with full contributor attribution (`Contributed by @handle`,
+`Co-Authored-By:`, `CHANGELOG.md`), and the internal PR lists the outside PR on
+a `Supersedes #N` line so the [closeout](#fix-wave-closeout) closes it cleanly
+with a link to the verified fix. Direct external merges are rare exceptions,
+limited to narrowly scoped, mechanically verified typo or human-readable
+documentation fixes (never agent-loaded Markdown) or explicitly trusted
+maintainers after full internal review and CI. The steps below document the
+older batch procedure; steps 4 to 7 still apply to any internal rebuild PR.
 
 1. **Categorize** — group PRs by theme (bug fixes, features, infra, docs)
-2. **Deduplicate** — if two PRs fix the same thing, pick the one that changes fewer
-   lines. Close the other with a note pointing to the winner.
-3. **Collector branch** — create a feature branch (e.g. `garrytan/fix-wave-N`), cherry-pick
-   or manually re-implement the best fixes from each PR. Do NOT merge PR branches directly —
-   read the diff, understand the fix, and write it yourself if needed.
-4. **Test the wave** — verify with `bun test && bun run test:e2e` (full E2E lifecycle).
-   Every fix in the wave must have test coverage. Run
-   `bun run audit:contributors <base>..<collector-head>` over the collector branch's
-   own, already-read commits to re-prove, per merged change, that its tests fail with its
+2. **Deduplicate** — if two PRs fix the same thing, pick the cleanest design
+   for the internal rebuild, credit every contributor whose report or reference
+   PR informed the fix (`Contributed by @handle`, `Co-Authored-By:`, and
+   `Supersedes #N`), and close each outside PR cleanly with a link to the
+   verified fix.
+3. **Internal rebuild branch** — create a branch from current `master`, read
+   the external diff as text only, understand the root cause, and re-implement
+   the fix from scratch with independent tests. Never check out, cherry-pick,
+   or merge external code branches directly.
+4. **Test the rebuild** — verify with `bun test && bun run test:e2e` (full E2E lifecycle).
+   Every fix must have test coverage. Run
+   `bun run audit:contributors <base>..<rebuild-head>` over the internal rebuild branch's
+   own, already-read commits to re-prove, per change, that its tests fail with its
    product hunks reversed. Never pass `--prs` with open outside PR heads: it trial-merges
    those heads and runs their tests, and outside code is never run. Its Markdown table
    keeps mechanical results apart from your verdicts
-   (see [Contributor audit](TESTING.md#contributor-audit)). Paste the table into the wave
+   (see [Contributor audit](TESTING.md#contributor-audit)). Paste the table into the
    PR body.
-5. **Security review** — run `bun run wave-security-scan <base>..<collector-head>` over the
-   collector branch (the repeatable mechanical sweep). It ALARMS on newly-introduced
+5. **Security review** — run `bun run wave-security-scan <base>..<rebuild-head>` over the
+   internal rebuild branch (the repeatable mechanical sweep). It ALARMS on newly-introduced
    obfuscation/eval in code, secrets found by gitleaks **with the test/skills allowlist
    stripped**, and any committed `admin/dist` change (the bundle-backdoor artifact); new
    outbound endpoints, spawns, env reads, and dependency changes print as context. Exit 1
@@ -1213,11 +1359,16 @@ master unless its head repository is `garrytan/gbrain` or the `maintainer-overri
 label counts. Only maintainers can push to `garrytan/gbrain`, so GBRA thread PRs
 (`capy/*`) and `garrytan/*` branches pass; fork PRs fail whatever their branch is
 called. When a contributor PR opens, a second job posts one comment with the same
-text as the failure: how outside PRs are handled (documentation merged as it is
-after a text read, small correct fixes rebuilt with credit, everything else read as
-a report and rebuilt with credit when taken, `Contributed by @handle` plus a
-`Co-Authored-By:` trailer), the proof a larger change needs, who the open-PR limit
-applies to, and a link to CONTRIBUTING.md "How an outside pull request is handled".
+text as the failure: how outside contributions are handled (responsiveness is
+open while the code supply chain is closed; external PRs are welcomed as
+high-signal reference implementations, repros, and design proposals; accepted
+code fixes are rebuilt and verified internally with full attribution via
+`Contributed by @handle`, `Co-Authored-By:`, and `CHANGELOG.md`, then closed
+cleanly with a link to the verified fix; rare direct-merge exceptions are
+limited to narrowly scoped, mechanically verified typo/human-readable doc fixes
+or explicitly trusted maintainers), what proof speeds up triage, who the
+open-PR limit applies to, and links to `CONTRIBUTING.md#welcome-prs` and
+`CONTRIBUTING.md#how-an-outside-pull-request-is-handled`.
 
 The workflow uses `pull_request_target`, so the workflow and
 `scripts/fix-wave-gate.ts` always come from the default branch: a PR that edits
@@ -1229,8 +1380,10 @@ repository (deleted fork) fails closed. The check re-runs on `opened`, `edited`,
 
 **`maintainer-override` label.** Who: a human on `MAINTAINERS` in
 `scripts/fix-wave-gate.ts` (starts as `garrytan`; changing it is a reviewed PR to
-master). When: only for a PR a maintainer has decided may land from its fork, such as
-an outside documentation change or a PR a maintainer opened from a fork; record the reason in a PR comment. How it
+master). When: only for an approved direct-merge exception—a narrowly scoped,
+mechanically verified typo or human-readable documentation fix (never
+agent-loaded Markdown such as `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, or prompts)
+or a PR opened from a trusted maintainer's fork; record the reason in a PR comment. How it
 is checked: the label counts only when the most recent `labeled` timeline event for it
 was made by an allowlisted `User`; bots (`capy-ai[bot]`, `github-actions[bot]`, any
 `[bot]` login) never qualify, and removing the label fails the PR again. Audit: the run
@@ -1281,9 +1434,14 @@ job that needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or similar will fail
 with empty-env auth errors, regardless of what's set on the base repo. This
 is a GitHub security default, not a config bug.
 
-When the user says "check out <PR link>" and the PR is from `garrytan-agents`
-(or any other non-collaborator fork), move the branch into the base repo
-before running CI:
+This procedure applies **only** to owner-controlled `garrytan-agents` branches
+after full diff audit. **Never** check out, run, or push an outside
+contributor's fork branch to `origin` (doing so would bypass `contributor-gate`
+and expose base-repo CI secrets to untrusted code); read outside diffs as text
+only and re-implement accepted fixes on a fresh branch from `master`.
+
+When the user says "check out <PR link>" and the PR is from `garrytan-agents`,
+move that owner-controlled branch into the base repo before running CI:
 
 1. `gh pr checkout <N>` — pull down the fork's branch. Note the PR number and
    head branch name (`gh pr view <N> --json headRefName --jq .headRefName`).

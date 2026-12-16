@@ -25,8 +25,11 @@ import { openrouterModelSupportsSubagentLoop } from './ai/openrouter-families.ts
 import { splitProviderModelId } from './model-id.ts';
 import type { GBrainConfig } from './config.ts';
 import { loadConfig } from './config.ts';
+import { embeddedSettingsRecord, isEmbeddedEngine } from './embedded-engine.ts';
+import { embeddedEngineInScope, unscopedInEmbeddedProcess } from './engine-scope.ts';
+import { engineGatewayInput } from './ai/engine-gateway.ts';
 import { mergedProviderEnv } from './ai/provider-env.ts';
-import { RECIPES } from './ai/recipes/index.ts';
+import { getRecipe, RECIPES } from './ai/recipes/index.ts';
 import { latestOpenAITiers, rankOpenAIChatModels } from './ai/openai-latest.ts';
 
 export type ModelTier = 'utility' | 'reasoning' | 'deep' | 'subagent';
@@ -141,13 +144,26 @@ function discoveredOrStaticOpenAITier(tier: ModelTier): string {
   return typeof discovered === 'string' ? discovered : openaiStaticTierFallback()[tier];
 }
 
+function deepseekTier(tier: ModelTier): string {
+  switch (tier) {
+    case 'deep':
+      return 'deepseek:deepseek-v4-pro';
+    case 'utility':
+    case 'reasoning':
+    case 'subagent':
+    default:
+      return 'deepseek:deepseek-flash';
+  }
+}
+
 export const PROVIDER_TIER_DEFAULTS: ReadonlyArray<{
-  provider: 'anthropic' | 'openai';
+  provider: 'anthropic' | 'openai' | 'deepseek';
   envKey: string;
   tiers: (tier: ModelTier) => string;
 }> = [
   { provider: 'anthropic', envKey: 'ANTHROPIC_API_KEY', tiers: (tier) => TIER_DEFAULTS[tier] },
   { provider: 'openai', envKey: 'OPENAI_API_KEY', tiers: discoveredOrStaticOpenAITier },
+  { provider: 'deepseek', envKey: 'DEEPSEEK_API_KEY', tiers: deepseekTier },
 ];
 
 /** loadConfig, throw-safe (the hasAnthropicKey pattern): unreadable config = env-only. */
@@ -175,6 +191,19 @@ const PIN_KEY_BY_TIER: Record<ModelTier, 'expansion_model' | 'chat_model'> = {
   utility: 'expansion_model', reasoning: 'chat_model', deep: 'chat_model', subagent: 'chat_model',
 };
 
+function mergedKeyEnv(
+  env?: Record<string, string | undefined>,
+): { fileCfg: GBrainConfig | null; merged: Record<string, string> } {
+  const fileCfg = env ? null : throwSafeLoadConfig();
+  return { fileCfg, merged: env ? realEnv(env) : mergedProviderEnv(fileCfg, process.env) };
+}
+
+function nonBlankEnv(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(([, v]) => v !== undefined && v.trim() !== ''),
+  ) as Record<string, string>;
+}
+
 /**
  * Resolve the default model for a tier, honoring which provider keys are
  * actually present. When `env` is passed it is used EXCLUSIVELY (no config
@@ -182,25 +211,32 @@ const PIN_KEY_BY_TIER: Record<ModelTier, 'expansion_model' | 'chat_model'> = {
  * env is computed from the file-plane config + process.env, and a SERVABLE
  * file-plane pin for the tier is consulted below the key walk (#3813).
  */
+export function resolveTierDefaultDetailed(
+  tier: ModelTier,
+  env?: Record<string, string | undefined>,
+): { model: string; fromFilePin: boolean } {
+  const { fileCfg, merged } = mergedKeyEnv(env);
+  // Check primary keyed defaults (anthropic, openai) first so keyed routing stays unchanged (#3813).
+  for (const entry of PROVIDER_TIER_DEFAULTS) {
+    if (entry.provider === 'deepseek') continue;
+    if (merged[entry.envKey]) return { model: entry.tiers(tier), fromFilePin: false };
+  }
+  // #3813: when no anthropic/openai key is present, honor a servable file-plane
+  // pin before falling back to secondary provider defaults (e.g. deepseek) or the Anthropic floor.
+  const rawPin = fileCfg?.[PIN_KEY_BY_TIER[tier]]?.trim();
+  const pin = rawPin ? (DEFAULT_ALIASES[rawPin] ?? rawPin) : undefined;
+  if (pin && providerKeyReady(pin, merged)) return { model: pin, fromFilePin: true };
+  for (const entry of PROVIDER_TIER_DEFAULTS) {
+    if (merged[entry.envKey]) return { model: entry.tiers(tier), fromFilePin: false };
+  }
+  return { model: TIER_DEFAULTS[tier], fromFilePin: false };
+}
+
 export function resolveTierDefault(
   tier: ModelTier,
   env?: Record<string, string | undefined>,
 ): string {
-  const fileCfg = env ? null : throwSafeLoadConfig();
-  const merged = env ? realEnv(env) : mergedProviderEnv(fileCfg, process.env);
-  for (const entry of PROVIDER_TIER_DEFAULTS) {
-    if (merged[entry.envKey]) return entry.tiers(tier);
-  }
-  // #3813: no anthropic/openai key. PROVIDER_TIER_DEFAULTS knows only those
-  // two, so a single-provider install (deepseek, openrouter, together, ...)
-  // used to land on the Anthropic floor and every bare-default caller
-  // (extract_atoms, facts classify, page-summary, ...) called a provider with
-  // no key. A servable pin for this tier beats the floor. Sits BELOW the key
-  // walk so keyed installs route byte-for-byte as before.
-  const rawPin = fileCfg?.[PIN_KEY_BY_TIER[tier]]?.trim();
-  const pin = rawPin ? (DEFAULT_ALIASES[rawPin] ?? rawPin) : undefined;
-  if (pin && providerKeyReady(pin, merged)) return pin;
-  return TIER_DEFAULTS[tier];
+  return resolveTierDefaultDetailed(tier, env).model;
 }
 
 /**
@@ -223,6 +259,33 @@ export function providerKeyReady(model: string, env: Record<string, string>): bo
   const required = recipe.auth_env?.required ?? [];
   if (required.length === 0) return true;
   return required.every((k) => !!env[k]);
+}
+
+/**
+ * True when `model`'s chat provider is allowed and has every required auth env
+ * var present (non-blank). Respects an explicit `env` override (hermetic tests)
+ * first, then an embedded engine's scoped `settings.ai.providers` (never leaking
+ * host `process.env` or `~/.gbrain/config.json` into an embedded engine), and
+ * otherwise the merged file-plane config + process env.
+ */
+export function isChatProviderKeyReady(
+  model: string,
+  env?: Record<string, string | undefined>,
+  engine?: object | null,
+): boolean {
+  if (!env) {
+    const embedded = (engine && isEmbeddedEngine(engine) ? engine : undefined) ?? embeddedEngineInScope();
+    if (embedded) {
+      const settings = embeddedSettingsRecord(embedded);
+      if (!settings) return false;
+      const { providers, config } = engineGatewayInput(settings);
+      const { provider } = splitProviderModelId(model);
+      if (!provider || !providers.has(provider.trim().toLowerCase())) return false;
+      return providerKeyReady(model, nonBlankEnv(config.env));
+    }
+    if (unscopedInEmbeddedProcess()) return false;
+  }
+  return providerKeyReady(model, nonBlankEnv(mergedKeyEnv(env).merged));
 }
 
 const _unservablePinWarningsEmitted = new Set<string>();
@@ -268,6 +331,7 @@ function resolveEffectiveModelForTier(
     const fullPin = rawPin === 'gpt'
       ? discoveredOrStaticOpenAITier('deep')
       : DEFAULT_ALIASES[rawPin] ?? rawPin;
+    if (fullPin.match(/[:/]/)?.[0] === '/' && !getRecipe(splitProviderModelId(fullPin).provider ?? '')) return { model: fullPin, source: 'file_pin' };
     if (providerKeyReady(fullPin, merged)) return { model: fullPin, source: 'file_pin' };
     if (!_unservablePinWarningsEmitted.has(fullPin)) {
       _unservablePinWarningsEmitted.add(fullPin);
@@ -413,6 +477,7 @@ export interface ResolvedModel {
   source: ResolveSource;
   substituted_from?: string;
   substitution_reason?: SubagentSubstitutionReason;
+  from_file_pin?: boolean;
 }
 
 export type SubagentSubstitutionReason = 'no_tools' | 'no_subagent_loop' | 'unknown_provider';
@@ -514,8 +579,10 @@ export async function resolveModelDetailed(
   //    canonical model for the first env-ready provider wins over the
   //    caller-supplied fallback.
   if (opts.tier && TIER_DEFAULTS[opts.tier]) {
-    const resolved = await resolveAlias(engine, resolveTierDefault(opts.tier));
-    return withSubagentGate(resolved, opts.tier, 'tier-default', 'tier_default');
+    const tierDefault = resolveTierDefaultDetailed(opts.tier);
+    const resolved = await resolveAlias(engine, tierDefault.model);
+    const gated = withSubagentGate(resolved, opts.tier, 'tier-default', 'tier_default');
+    return tierDefault.fromFilePin ? { ...gated, from_file_pin: true } : gated;
   }
 
   // 8. Hardcoded fallback (caller-supplied)

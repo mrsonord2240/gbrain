@@ -22,6 +22,7 @@
  */
 import { normalizeSlug } from '../utils.ts';
 import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { OperationContext } from '../operations.ts';
@@ -31,7 +32,7 @@ import { readFix } from '../ops/op-fix.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
 import { LINKS_FENCE_BEGIN, LINKS_FENCE_END } from '../links-fence.ts';
-import { parseMarkdown, serializePageToMarkdown, timelineSentinelKind } from '../markdown.ts';
+import { bareTimelineSectionLine, FENCE_TOGGLE_RE, isBareTimelineHeading, parseMarkdown, serializePageToMarkdown, timelineSentinelKind } from '../markdown.ts';
 import { buildContentFlagMarker, CONTENT_FLAG_KEY, isQuarantined } from '../quarantine.ts';
 import { sizeStateField } from '../page-embedding-budget.ts';
 import { assertKnowledgePublicationAllowed } from '../shared-skills/knowledge-guard.ts';
@@ -41,7 +42,7 @@ import { assessWriteGate, DEFAULT_WRITE_GATE_CONFIG, frontmatterText, stripManag
 import { applyTrustAllowRules } from '../trust/allow-rules.ts';
 import { gateField, gateInput } from '../trust/gate-outcomes.ts';
 import { recordPageGateReceipt } from '../write-gate-store.ts';
-import { pageGateTrust, pageWriteTrust, recordAgentPageLowering, stampPageTrustMarker, storedPageTier } from '../trust/page-write.ts';
+import { assertNotLoweringTrust, pageGateTrust, pageWriteTrust, recordAgentPageLowering, stampPageTrustMarker, storedPageTier } from '../trust/page-write.ts';
 import { readPageBodyPolicy } from '../page-body/limits.ts';
 import { isSegmentedPage, withoutBody } from '../page-body/page-shape.ts';
 import { openSegmentedBody, readBodyRange } from '../page-body/read-range.ts';
@@ -83,6 +84,7 @@ export interface AppendPageInput {
   expected_tail_sha256?: string;
   region?: AppendRegion;
   separator?: AppendSeparator;
+  refuse_lowering?: boolean;
   wait_ms?: unknown;
 }
 
@@ -92,6 +94,7 @@ interface AppendIntent {
   body_ref?: AppendBodyRef;
   region: AppendRegion;
   separator: AppendSeparator;
+  refuse_lowering?: boolean;
   preconditions: { expected_revision?: string; expected_tail_sha256?: string };
 }
 
@@ -158,8 +161,12 @@ function parseAppendInput(input: AppendPageInput): AppendIntent {
     if (ref?.kind !== 'staging' || !isWriteRequestId(ref.staging_id) || typeof ref.sha256 !== 'string' || !SHA256.test(ref.sha256)
       || !Number.isSafeInteger(ref.bytes) || ref.bytes <= 0) throw invalid('body_ref must name a sealed upload staging.', 'Commit the upload session with commit_page_upload.');
   }
+  if (input.refuse_lowering !== undefined && typeof input.refuse_lowering !== 'boolean') {
+    throw invalid('refuse_lowering must be a boolean.', 'Pass refuse_lowering: true to refuse appends that would lower a page trust tier, or omit it.');
+  }
   return { kind: 'append_page', ...(input.text !== undefined ? { text: input.text } : { body_ref: { kind: 'staging', staging_id: input.body_ref!.staging_id,
     sha256: input.body_ref!.sha256, bytes: input.body_ref!.bytes } }), region, separator,
+    ...(input.refuse_lowering !== undefined ? { refuse_lowering: input.refuse_lowering } : {}),
     preconditions: { ...(input.expected_revision ? { expected_revision: input.expected_revision.toLowerCase() } : {}),
       ...(tail ? { expected_tail_sha256: tail.toLowerCase() } : {}) } };
 }
@@ -168,7 +175,7 @@ function parseAppendInput(input: AppendPageInput): AppendIntent {
  * Admit one append (append_page, and lane 3b's commit_page_upload for mode 'append' with `body_ref`) and wait for its
  * receipt as put_page does. A `tail_changed` refusal carries the current tail digest when the caller may see it.
  */
-export async function admitPageAppend(ctx: OperationContext, input: AppendPageInput, opts: { stagedBody?: true } = {}): Promise<Record<string, unknown>> {
+export async function admitPageAppend(ctx: OperationContext, input: AppendPageInput, opts: { stagedBody?: true; includeDanglingLinks?: true } = {}): Promise<Record<string, unknown>> {
   const intent = parseAppendInput(input);
   const params = { slug: input.slug, ...(input.source_id !== undefined ? { source_id: input.source_id } : {}), request_id: input.request_id,
     ...(input.wait_ms !== undefined ? { wait_ms: input.wait_ms } : {}), ...intent };
@@ -256,39 +263,177 @@ async function appendedText(engine: BrainEngine, intent: AppendIntent): Promise<
   return text;
 }
 
+/**
+ * O(1)-memory streaming equivalent of `needsEmptyTimelineSentinel` (markdown.ts) over streamed truth bytes:
+ * detects whether an emitted timeline-less truth region holds a bare dated `## Timeline` / `## History` section
+ * that `splitBody` would peel off on reimport unless guarded by a trailing empty `<!-- timeline -->` sentinel.
+ */
+class StreamedTruthSentinelTracker {
+  // Collapse any consecutive run of >=3 whitespace chars or >=3 '*' chars to length 2 before capping at 64 chars.
+  // Every regex in findBareTimelineSection (FENCE_TOGGLE_RE, isBareTimelineHeading, bareTimelineSectionLine,
+  // DATED_BULLET_RE) is invariant under this compression and finishes well before char 64, giving O(1) memory
+  // with exact grammar equivalence on arbitrary-length lines.
+  private static readonly MAX_COMPRESSED_CHARS = 64;
+  private readonly decoder = new StringDecoder('utf8');
+  private line = '';
+  private sawLineChar = false;
+  private wsRun = 0;
+  private starRun = 0;
+  private inFence = false;
+  private sawContent = false;
+  private candidate: { datedBullets: number } | null = null;
+  private foundBareSection = false;
+
+  private feedText(text: string): void {
+    let i = 0;
+    const len = text.length;
+    while (i < len && !this.foundBareSection) {
+      if (this.line.length >= StreamedTruthSentinelTracker.MAX_COMPRESSED_CHARS) {
+        const nl = text.indexOf('\n', i);
+        if (nl === -1) return;
+        this.flushLine();
+        i = nl + 1;
+        continue;
+      }
+      const ch = text[i]!;
+      if (ch === '\n') {
+        this.flushLine();
+        i++;
+        continue;
+      }
+      this.sawLineChar = true;
+      const c = text.charCodeAt(i);
+      const isWs = c <= 0x20
+        ? (c === 0x20 || c === 0x09 || c === 0x0d || c === 0x0b || c === 0x0c)
+        : (c >= 0xa0 && /\s/.test(ch));
+      if (isWs) {
+        this.wsRun++;
+        this.starRun = 0;
+        if (this.wsRun <= 2) this.line += ch;
+      } else if (ch === '*') {
+        this.starRun++;
+        this.wsRun = 0;
+        if (this.starRun <= 2) this.line += ch;
+      } else {
+        this.wsRun = 0;
+        this.starRun = 0;
+        this.line += ch;
+      }
+      i++;
+    }
+  }
+
+  private flushLine(): void {
+    const raw = this.line;
+    this.line = '';
+    this.sawLineChar = false;
+    this.wsRun = 0;
+    this.starRun = 0;
+    this.onLine(raw);
+  }
+
+  push(chunk: Uint8Array): void {
+    if (this.foundBareSection || chunk.length === 0) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const text = this.decoder.write(buf);
+    if (text.length > 0) this.feedText(text);
+  }
+
+  finish(): boolean {
+    if (!this.foundBareSection) {
+      const tail = this.decoder.end();
+      if (tail.length > 0) this.feedText(tail);
+      if (this.sawLineChar) this.flushLine();
+      if (this.candidate && this.candidate.datedBullets > 0) this.foundBareSection = true;
+    }
+    return this.foundBareSection;
+  }
+
+  private onLine(line: string): void {
+    if (this.foundBareSection) return;
+    if (this.candidate !== null) {
+      const step = bareTimelineSectionLine(line, this.candidate.datedBullets);
+      if (step === 'end') {
+        if (this.candidate.datedBullets > 0) { this.foundBareSection = true; return; }
+        this.candidate = null;
+      } else if (step === 'bullet') {
+        this.candidate.datedBullets++;
+        this.sawContent = true;
+        return;
+      } else if (step === 'blank' || step === 'wrap') {
+        if (FENCE_TOGGLE_RE.test(line)) this.inFence = !this.inFence;
+        if (line.trim().length > 0) this.sawContent = true;
+        return;
+      } else {
+        this.candidate = null;
+      }
+    }
+    if (FENCE_TOGGLE_RE.test(line)) {
+      this.inFence = !this.inFence;
+      this.sawContent = true;
+      return;
+    }
+    if (!this.inFence && this.sawContent && isBareTimelineHeading(line)) {
+      this.candidate = { datedBullets: 0 };
+    }
+    if (line.trim().length > 0) this.sawContent = true;
+  }
+}
+
 /** The new Markdown file of a segmented page: its stored regions with `replacements` applied (a ledger that rewrites bytes refuses: null). */
 async function splicedPageFile(engine: BrainEngine, snapshot: PageSnapshot, frontmatter: Record<string, unknown>, replacements: readonly BodyReplacement[],
   appendTo?: 'truth' | 'timeline'): Promise<StreamedFileContent | null> {
   const ledger = snapshotLedger(snapshot);
-  if (!appendTo && (ledgerApplies(ledger) || replacements.some(r => r.start === r.end))) return null;
+  if (!appendTo && ledgerApplies(ledger)) return null;
   const head = serializePageToMarkdown({ ...withoutBody(snapshot.page), frontmatter, compiled_truth: '', timeline: '' } as never, snapshot.tags).slice(0, -1);
   const pageId = Number(snapshot.page.id);
   const produce = async function* (exec: BrainEngine): AsyncIterable<Uint8Array | string> {
     const body = await openSegmentedBody(exec, { pageId, ledger });
+    // Exact same region ownership rule as page-body/splice.ts: an insertion at truthBytes appends to truth.
+    const regionOf = (r: BodyReplacement): 'truth' | 'timeline' =>
+      body.bodyBytes > body.truthBytes && (r.start === r.end ? r.start > body.truthBytes : r.start >= body.truthBytes) ? 'timeline' : 'truth';
     yield head;
+    const truthTracker = new StreamedTruthSentinelTracker();
     let separated = false;
     for (const region of ['truth', 'timeline'] as const) {
       const pieces = async function* (): AsyncIterable<Uint8Array> {
+        let first = true;
         for await (const piece of readBodyRange(exec, { pageId, space: 'stored', start: 0, end: Infinity, audience: 'trusted', region, body })) {
           if (appendTo) { yield piece.bytes; continue; }
+          if (!piece.bytes.length) continue;
           const start = piece.storedStart, end = start + piece.bytes.length;
-          let at = 0;
-          for (const r of replacements) {
-            if (r.start >= end || r.end <= start) continue;
-            if (r.start > start + at) yield piece.bytes.subarray(at, r.start - start);
-            if (r.start >= start) yield r.bytes;
-            at = Math.max(at, Math.min(r.end, end) - start);
+          const mine = replacements.filter(r => r.start === r.end
+            ? regionOf(r) === region && (r.start > start || (first && r.start === start)) && r.start <= end
+            : r.start < end && r.end > start);
+          first = false;
+          let cur = start;
+          for (const r of mine) {
+            if (r.start === r.end || r.start >= start) {
+              if (r.start > cur) yield piece.bytes.subarray(cur - start, r.start - start);
+              if (r.bytes.length) yield r.bytes;
+              cur = r.start === r.end ? r.start : Math.min(r.end, end);
+            } else {
+              cur = Math.max(cur, Math.min(r.end, end));
+            }
           }
-          if (at < piece.bytes.length) yield piece.bytes.subarray(at);
+          if (cur < end) yield piece.bytes.subarray(cur - start);
         }
-        if (appendTo === region) for (const r of replacements) yield r.bytes;
+        if (appendTo === region) {
+          for (const r of replacements) yield r.bytes;
+        } else if (!appendTo && first) {
+          for (const r of replacements) {
+            if (r.start === r.end && regionOf(r) === region && r.bytes.length) yield r.bytes;
+          }
+        }
       };
       for await (const bytes of pieces()) {
         if (!bytes.length) continue;
+        if (region === 'truth') truthTracker.push(bytes);
         if (region === 'timeline' && !separated) { yield TIMELINE_SEPARATOR; separated = true; }
         yield bytes;
       }
     }
+    if (!separated && truthTracker.finish()) yield '\n\n<!-- timeline -->';
     yield '\n';
   };
   return StreamedFileContent.measure(engine, produce);
@@ -321,6 +466,7 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
   const [, pack, storedTier] = await Promise.all([assertKnowledgePublicationAllowed(engine, row),
     loadActivePackForEngine(engine, { remote: row.authority.remote, sourceId: row.source_id }).catch(() => null), storedPageTier(engine, row.source_id, row.slug)]);
   const trust = pageWriteTrust(row, frontmatter);
+  assertNotLoweringTrust(row, trust, storedTier);
   const gateTrust = pageGateTrust(row, trust, storedTier);
   const gateConfig = (await loadImportSanityConfig(engine)).writeGate ?? DEFAULT_WRITE_GATE_CONFIG;
   if (gateTrust?.tier === 'external_untrusted' && writeGateApplies(gateTrust.tier, gateConfig)) return null;
@@ -356,6 +502,7 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
     const { flipRetireMaxRows } = policy;
     let applied: { complete: boolean } | null = null;
     return { observedRevision: stored.revision, file, ...await pageDatabaseOnlyPublication(engine, row, file), ...(trust ? { trust } : {}),
+      validate: async tx => { assertNotLoweringTrust(row, trust, await storedPageTier(tx, row.source_id, row.slug)); },
       apply: async tx => {
         await tx.createVersion(row.slug, source);
         applied = await applySegmentedBody(tx, { slug: row.slug, sourceId: row.source_id, pageId, prepared, promotion: false, retireMaxRows: flipRetireMaxRows,

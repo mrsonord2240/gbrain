@@ -7,7 +7,7 @@ import { transientDatabaseFailure } from '../core/persistence/transient-retry.ts
 import { OPERATION_MANIFEST } from '../core/operation-manifest.generated.ts';
 import { isCallable, publishGatesFromDisabled } from '../core/ops/callable.ts';
 import { VERSION } from '../version.ts';
-import { buildToolDefs } from './tool-defs.ts';
+import { buildVisibleToolDefs } from './tool-defs.ts';
 import type { ToolResult } from './dispatch.ts';
 import { findInvalidParam, normalizeOptionalParams, schemaInvalidParams, parseStrictParamsMode } from './validate-params.ts';
 import { clampSurface, createStdioSurfaceState, resolveAdvertisedSurface, stdioToolListing, sessionWidenAllowed, surfaceEnvInvalidNotice, type McpAccess, type McpSurface, type SurfaceSource } from './surface.ts';
@@ -17,6 +17,7 @@ import { parseResultRowsMode, resolveResultRowsMode } from './result-rows.ts';
 import { loadConfig } from '../core/config.ts';
 import { requestConfigRows, withRequestConfigSnapshot } from '../core/config-snapshot.ts';
 import { gcSessionContextState } from '../core/context/session-state.ts';
+import { createSessionAdvisoryDedup } from '../core/persistence/page-advisories.ts';
 import { installInstructionsResolver, MCP_SERVER_DESCRIPTION, readInstructionContent, resolveMcpInstructions } from './instructions.ts';
 import { instructionReadiness, stdioCapabilityReadiness } from './initialize-context.ts';
 import { STATUS_TOOL_DEF, STATUS_TOOL_NAME, attemptStatusRecovery, statusHeadline, statusInstructionLine, statusModeErrorResult, statusModeOf, statusPayload, statusToolResult } from './status-mode.ts';
@@ -217,10 +218,14 @@ export async function stdioVisibleTools<T extends OperationMeta>(
   surfacedOps: T[],
 ): Promise<T[]> {
   let scopes: readonly string[] = [];
+  let scopedAllowedOps: readonly string[] | null = null;
   if (surfacedOps.some(op => op.requiredScopes?.length) && !isEngineDegraded(engine)) {
     try {
       const verified = await verifyLocalWriter(engine, await readLocalWriter(engine, 'stdio'));
-      if (verified.remote) scopes = verified.grant.scopes;
+      if (verified.remote) {
+        scopes = verified.grant.scopes;
+        scopedAllowedOps = verified.grant.operations;
+      }
     } catch {}
   }
   // Degraded serve (db-availability 4c): fail-closed WITHOUT touching the
@@ -243,7 +248,10 @@ export async function stdioVisibleTools<T extends OperationMeta>(
   // Agent contract v1 (A2): the one callability predicate. The surface was
   // applied by the caller (surfacedOps), so 'full' here adds no filter.
   const publishGates = publishGatesFromDisabled(surfacedOps, gateDisabled);
-  return surfacedOps.filter(op => isCallable(op, { transport: 'stdio', surface: 'full', scopes, publishGates }));
+  return surfacedOps.filter(op =>
+    isCallable(op, { transport: 'stdio', surface: 'full', scopes, publishGates })
+    && (!op.requiredScopes?.length || scopedAllowedOps == null || scopedAllowedOps.includes(op.name)),
+  );
 }
 
 // ─── #4409: in-flight stdio RPC tracking ────────────────────────────────
@@ -291,6 +299,10 @@ function stdioSurfaceSession(
     surface: clampSurface(opts.surface ?? 'full'), source: opts.surfaceSource ?? (opts.surface ? 'flag' : 'default'), readOnly: opts.access === 'read-only',
     onWiden: ({ from, to, added }) => {
       process.stderr.write(`[gbrain-serve] surface_widened from=${from} to=${to} op=request_tools added=${added.length}\n`);
+      Promise.resolve(server()?.sendToolListChanged()).catch(() => { /* best-effort */ });
+    },
+    onEnablePack: ({ pack, added }) => {
+      process.stderr.write(`[gbrain-serve] pack_enabled pack=${pack} op=request_tools added=${added.length}\n`);
       Promise.resolve(server()?.sendToolListChanged()).catch(() => { /* best-effort */ });
     },
   });
@@ -355,7 +367,47 @@ export async function stdioFirstSessionLane(engine: BrainEngine, opts: { readOnl
   }
 }
 
-export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpSurface; surfaceSource?: SurfaceSource; invalidSurfaceEnv?: string; sourceGuard?: boolean; onBootPhase?: (phase: string) => void; access?: McpAccess; advertise?: McpSurface; stdioMember?: string } = {}) {
+export interface StdioMcpLifecycle {
+  onShutdown: (cleanup: () => Promise<void> | void) => void;
+  triggerShutdown: (reason: string) => void;
+  isShuttingDown: () => boolean;
+}
+
+function installStandaloneStdioShutdown(
+  engine: BrainEngine,
+  transport: { onclose?: () => void },
+  cleanupMcp: () => Promise<void>,
+  markShuttingDown: () => boolean,
+): void {
+  const shutdown = (reason: string, code = 0) => {
+    if (!markShuttingDown()) return;
+    process.stderr.write(`[gbrain-serve] shutdown: ${reason}\n`);
+    const deadline = setTimeout(() => { process.exit(code); }, 5_000);
+    deadline.unref?.();
+    import('../core/pglite-lifecycle.ts')
+      .then((m) => m.markPgliteClosing(engine))
+      .catch(() => { // silent-read-ok: best-effort closing hint
+      })
+      .then(() => cleanupMcp())
+      .then(() => import('../core/serve-sync-runner.ts').then((m) => m.shutdownDelegatedSync()))
+      .catch(() => { // silent-read-ok: best-effort delegated sync abort
+      })
+      .then(() => Promise.resolve(engine.disconnect?.()))
+      .catch(() => { // silent-read-ok: best-effort disconnect before exit
+      })
+      .finally(() => { clearTimeout(deadline); process.exit(code); });
+  };
+  if (process.env.MCP_STDIO !== '1') {
+    process.stdin.on('end', () => shutdown('stdin end'));
+    process.stdin.on('close', () => shutdown('stdin close'));
+  }
+  transport.onclose = () => shutdown('transport close');
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGHUP', () => shutdown('SIGHUP'));
+}
+
+export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpSurface; surfaceSource?: SurfaceSource; invalidSurfaceEnv?: string; sourceGuard?: boolean; onBootPhase?: (phase: string) => void; access?: McpAccess; advertise?: McpSurface; stdioMember?: string; lifecycle?: StdioMcpLifecycle } = {}) {
   const config = loadConfig();
   const bootPhase = (phase: string) => { try { opts.onBootPhase?.(phase); } catch { /* diagnostic only */ } };
   // Refuse to serve a well-formed GBRAIN_SOURCE that no active source row
@@ -373,7 +425,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   // remote:true — so gate-off ops are subtracted per tools/list below.
   // (Resolved before Server construction: the initialize instructions need
   // the allowed-op set to decide whether extract_facts may be advertised.)
-  let server: Server | null = null;
+  let server: Server | null = null; const advisoryDedup = createSessionAdvisoryDedup();
   const { session, finishResult, statusResult } = stdioSurfaceSession(opts, () => server);
 
   const gate = deferredBoot({ degraded: isEngineDegraded(engine) }); // engine-dependent boot waits for the handshake
@@ -430,7 +482,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
         if (verified.remote) scopes = verified.grant.scopes;
       } catch {}
     }
-    return { transport: 'stdio', scopes, surface: session.surface, surface_source: session.source, access: session.readOnly ? 'read-only' : 'full', source_id: scope.sourceId,
+    return { transport: 'stdio', scopes, surface: session.surface, surface_source: session.source, access: session.readOnly ? 'read-only' : 'full', source_id: scope.sourceId, ...(session.enabledPacks.size > 0 ? { enabled_packs: [...session.enabledPacks] } : {}),
       available_operations: available,
       administration: mcpAdministrationGuidance(),
       shared_skills: { protocol_version: 2, catalog: available.includes('list_skills') && available.includes('get_skill'),
@@ -461,7 +513,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   // tools/list without a serve restart (matches the HTTP transports).
   server.setRequestHandler(ListToolsRequestSchema, async () => trackStdioRpc(() => gate.list(async () => {
     if (statusMode && isEngineDegraded(engine)) return { tools: [STATUS_TOOL_DEF] };
-    const tools = buildToolDefs(await listing.listed(await stdioVisibleTools(engine, session.surfacedOps)), { strictParams });
+    const tools = await stdioVisibleTools(engine, session.surfacedOps).then(async v => buildVisibleToolDefs(v, await listing.listed(v), { strictParams }));
     listing.noteServed(tools.map(t => t.name));
     return { tools };
   })));
@@ -535,7 +587,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
       // v0.31 (eD3): _meta.brain_hot_memory injection so Claude Desktop /
       // Code see the brain's relevant hot memory automatically alongside
       // every tool-call response. Best-effort; absorbs errors.
-      metaHook: getBrainHotMemoryMeta,
+      metaHook: getBrainHotMemoryMeta, advisoryDedup,
       // MEMORY_VERBS v1: fail-closed surface enforcement + usage attribution.
       ...(session.allowedOps ? { allowedOps: session.allowedOps } : {}),
       surface: session.surface,
@@ -557,18 +609,41 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
   // attempts on background work instead of tool calls.
   let ipcBinding: { close: () => void } | null = null;
   let startupSweep: { cancel: () => void } | null = null;
+  let shuttingDown = false;
+  const isShuttingDown = (): boolean => shuttingDown || opts.lifecycle?.isShuttingDown() === true;
+  let mcpCleanedUp = false;
+  const cleanupMcp = async (): Promise<void> => {
+    if (mcpCleanedUp) return;
+    mcpCleanedUp = true;
+    try { startupSweep?.cancel(); } catch { /* silent-read-ok: best-effort shutdown cancel */ }
+    ipcBinding?.close();
+    ipcBinding = null;
+    // Cathedral 5: abort the in-flight checkpoint harvest + drop its queue BEFORE engine.disconnect.
+    await import('../core/context/checkpoint-harvest.ts').then((m) => m.shutdownCheckpointHarvest()).catch(() => { /* silent-read-ok: best-effort harvest abort */ });
+  };
+  if (opts.lifecycle) {
+    opts.lifecycle.onShutdown(cleanupMcp);
+    (transport as { onclose?: () => void }).onclose = () => opts.lifecycle!.triggerShutdown('transport-close');
+  }
+
   const bootEngineDependents = async (): Promise<void> => {
+    if (isShuttingDown()) return;
     // Retrieval Reflex (#1981, D9=C): the resolve/turn_context/context_pack (+ delegated sync/sweep) IPC listener. Wiring
     // shared with `serve --http` via bindResolveIpcForServe (#4474) — best-effort; failure to bind never blocks the MCP server.
     const [{ servePersistenceIpcProvider, residentPersistenceConfig }, { bindResolveIpcForServe }] = await Promise.all([import('../core/persistence/provider.ts'), import('./resolve-ipc-binding.ts')]);
+    if (isShuttingDown()) return;
     bootPhase('source_scope');
     const { sourceId: ipcSourceId } = await resolveMcpStdioSourceScope(engine);
+    if (isShuttingDown()) return;
     bootPhase('persistence_consumer');
     const lean = readOnlyServeSkipsResidentDuties(!!session.readOnly, engine.kind);
     const persistence = lean ? undefined : await servePersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? { engine: engine.kind });
+    if (isShuttingDown()) return;
     bootPhase('resolve_ipc_bind');
     const firstSessionLane = await stdioFirstSessionLane(engine, { readOnly: lean || !!session.readOnly, stdioMember: opts.stdioMember });
+    if (isShuttingDown()) return;
     ipcBinding = await bindResolveIpcForServe(engine, ipcSourceId, persistence, { rememberCallable: () => !session.allowedOps || session.allowedOps.has('remember'), lean, firstSessionLane });
+    if (isShuttingDown()) { ipcBinding?.close(); ipcBinding = null; return; }
     import('../core/onboard/mcp-onboarding.ts').then(m => m.startOnboardingRefresher(engine, { idle: () => _stdioRpcsInFlight === 0 })).catch(() => { /* coaching is best-effort */ });
     if (lean) return void process.stderr.write(READ_ONLY_SERVE_NOTE);
 
@@ -585,11 +660,14 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
     // inside the helper). Lazy import keeps sweep code off the boot path.
     bootPhase('startup_sweep');
     try {
+      if (isShuttingDown()) return;
       const { armStartupSweep } = await import('../core/sweep.ts');
       const { sourceId } = await resolveMcpStdioSourceScope(engine);
+      if (isShuttingDown()) return;
       startupSweep = armStartupSweep(engine, {
         sourceId,
       });
+      if (isShuttingDown()) { startupSweep?.cancel(); startupSweep = null; }
     } catch {
       /* startup sweep is best-effort; never block serve */
     }
@@ -604,7 +682,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
       // A reconnect can complete while shutdown is already draining (stdin
       // EOF during the attempt) — booting IPC/sweep on an exiting process
       // would leak a socket binding past the shutdown close.
-      if (shuttingDown) return;
+      if (isShuttingDown()) return;
       process.stderr.write('[gbrain-serve] RECOVERED: database reachable — full service restored.\n');
       // Refresh clients holding the degraded (gate-hidden) tool catalog.
       Promise.resolve(server.sendToolListChanged()).catch(() => { /* best-effort */ });
@@ -614,46 +692,15 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
     await gate.run(bootPhase, bootEngineDependents);
   }
 
-  // Exit cleanly when MCP client disconnects (stdin EOF) or on signals.
-  // Without this, orphaned serve processes accumulate and contend for the
-  // PGLite write lock, causing ingest jobs (email-sync) to time out.
-  let shuttingDown = false;
-  const shutdown = (reason: string, code = 0) => {
-    if (shuttingDown) return;
+  // When runServe() owns the stdio lifecycle, it coordinates stdin EOF drain,
+  // signals, resident tickers, cleanupMcp, and bounded engine.disconnect() in
+  // one place. Standalone callers (e.g. test drivers) keep the fallback below.
+  if (opts.lifecycle) return;
+  installStandaloneStdioShutdown(engine, transport as { onclose?: () => void }, cleanupMcp, () => {
+    if (shuttingDown) return false;
     shuttingDown = true;
-    process.stderr.write(`[gbrain-serve] shutdown: ${reason}\n`);
-    try { startupSweep?.cancel(); } catch { /* noop */ }
-    ipcBinding?.close();
-    // Cathedral 5: abort the in-flight checkpoint harvest + drop its queue
-    // BEFORE engine.disconnect — the background-work registry's drain is
-    // CLI-exit-only by contract, and a fire-and-forget DB writer surviving
-    // disconnect busy-loops the single-writer lock (the #1762 hazard class).
-    import('../core/context/checkpoint-harvest.ts')
-      .then((m) => m.shutdownCheckpointHarvest())
-      .catch(() => {})
-      // Delegated-sync settle BEFORE disconnect (idempotent shared promise —
-      // serve.ts's beginShutdown races here on the same signals): the job's
-      // final checkpoint flush and row-lock release need the live engine.
-      .then(() => import('../core/serve-sync-runner.ts').then((m) => m.shutdownDelegatedSync()))
-      .catch(() => {})
-      .then(() => Promise.resolve(engine.disconnect?.()))
-      .catch(() => {})
-      .finally(() => process.exit(code));
-  };
-  // v0.34.1 (#870): when MCP_STDIO=1, the wrapping gateway (OpenClaw's
-  // bundle-mcp layer, others) often pipes the JSON-RPC handshake then
-  // closes its stdin half. Treating that as a permanent disconnect kills
-  // the server before the first tool call arrives. Signal handlers and
-  // transport.onclose still cover the legitimate shutdown paths.
-  if (process.env.MCP_STDIO !== '1') {
-    process.stdin.on('end', () => shutdown('stdin end'));
-    process.stdin.on('close', () => shutdown('stdin close'));
-  }
-  // @ts-ignore — SDK exposes onclose on transport
-  transport.onclose = () => shutdown('transport close');
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGHUP', () => shutdown('SIGHUP'));
+    return true;
+  });
 }
 
 // Backward compat: used by `gbrain call` command (trusted local path).

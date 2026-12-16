@@ -9,9 +9,10 @@ use napi_derive::napi;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use crate::binding::Pool;
 use crate::store_binding::{Brain, required};
 use gbrain_store::error::StoreError;
-use gbrain_store::seed::{DigestInput, KeyInput, SeedRow, fact_fingerprints};
+use gbrain_store::seed::{DigestInput, KeyInput, SeedRow};
 
 /// A non-negative whole number from JS that a double holds exactly.
 fn whole_number(value: f64, what: &str) -> Result<u64, StoreError> {
@@ -32,6 +33,20 @@ fn generation(value: f64) -> Result<u64, StoreError> {
 
 #[napi]
 impl Brain {
+    /// `configureSeedFingerprintContext(seedId, context)`: atomically binds a seed to the source
+    /// fingerprint semantics before any imported rows become usable.
+    #[napi]
+    pub fn configure_seed_fingerprint_context<'env>(
+        &self,
+        env: &'env Env,
+        seed_id: String,
+        context: String,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            s.configure_seed_fingerprint_context(&seed_id, &context)
+        })
+    }
+
     /// `seedPlan()`: the relations `importRelation` takes, in import order, each with the primary
     /// key columns the caller reads the table by: `[{ relation, key }]`.
     #[napi]
@@ -77,7 +92,10 @@ impl Brain {
     /// `replaceRelationRows(seedId, relation, generation, keys, rows, digests)`: resolves
     /// `{ upserted, deleted, skipped_older, displaced, dropped, unmapped_columns, losses }`.
     #[napi]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one parameter per argument of the JavaScript member it binds"
+    )]
     pub fn replace_relation_rows<'env>(
         &self,
         env: &'env Env,
@@ -100,7 +118,10 @@ impl Brain {
     /// `replaceInterval(seedId, relation, generation, lo, hi, rows, digests)`: resolves the same
     /// shape. `lo` (inclusive) and `hi` (exclusive) are hex sort keys; `null` is unbounded.
     #[napi]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one parameter per argument of the JavaScript member it binds"
+    )]
     pub fn replace_interval<'env>(
         &self,
         env: &'env Env,
@@ -151,7 +172,7 @@ impl Brain {
         env: &'env Env,
         texts: Vec<String>,
     ) -> napi::Result<Object<'env>> {
-        self.run(env, move |_| Ok(fact_fingerprints(&texts)))
+        self.run(env, move |s| s.fact_fingerprints(&texts))
     }
 
     /// `storedSeedId()`: resolves the id of the seed that owns the open store, or `null` when no seed has written to it.
@@ -191,6 +212,37 @@ impl Brain {
             let primary_max: BTreeMap<String, Option<String>> =
                 required(primary_max, "allocatorCheck primaryMax")?;
             s.allocator_check(&seed_id, &primary_max)
+        })
+    }
+
+    /// `allocatorAdvance(seedId, primaryFloor)`: raises every id counter to at least the floor, the
+    /// primary's highest id as text, and resolves the `allocatorCheck` report taken after the
+    /// write. `primaryFloor` is `{ [relation]: text | null }`; a counter is never lowered.
+    #[napi]
+    pub fn allocator_advance<'env>(
+        &self,
+        env: &'env Env,
+        seed_id: String,
+        primary_floor: Value,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let floors: BTreeMap<String, Option<String>> =
+                required(primary_floor, "allocatorAdvance primaryFloor")?;
+            s.allocator_advance(&seed_id, &floors)
+        })
+    }
+}
+
+#[napi]
+impl Pool {
+    /// `seedPlan()` without a store: the same plan `Brain#seedPlan()` resolves, built from the
+    /// compiled-in lists. It opens no store, takes no lock and starts no writer, so it answers while
+    /// a shadow child holds the store. The swap plan reads it to count gaps on the primary; it is
+    /// advisory, and the run's count behind the fence, through the store's own `seedPlan`, decides.
+    #[napi(js_name = "seedPlan")]
+    pub fn seed_plan(&self) -> napi::Result<Value> {
+        serde_json::to_value(gbrain_store::seed::plan()).map_err(|e| {
+            napi::Error::from_reason(format!("the seed plan could not be encoded: {e}"))
         })
     }
 }

@@ -139,10 +139,12 @@ gbrain auth register-client neuromancer-dept \
 
 The `register-client` command prints a `client_id` and `client_secret`.
 Note both. **Scope must include `admin`** for `run_doctor` (used by
-`gbrain remote doctor`) and generic background jobs. `submit_job` accepts
-only `sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
-registered root, so the host refuses the `autopilot-cycle` job that
-`gbrain remote ping` submits; run maintenance on the brain host. See the
+`gbrain remote doctor`) and generic background jobs (`gbrain jobs submit|cancel|retry`,
+`gbrain remote ping --sync`). `gbrain remote ping` itself is a read-only
+connectivity check (`whoami`, falling back to authenticated `tools/list`) that
+works on read-only grants and repo-less brains; `submit_job` accepts only
+`sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
+registered root. See the
 [authorization upgrade guide](../guides/authorization-upgrade.md#generic-remote-background-jobs).
 
 **Step 2 — On the thin client (neuromancer):**
@@ -521,6 +523,16 @@ per-file path and hash maps releases before v0.60.69 stored with prepared
 transfers and clone recovery records (migration v218); only digests and counts
 remain.
 
+If the successor is a different Git repository, keep each repository's
+[commit ledger](../guides/shared-checkout-git.md#commit-ledger) in its own
+Git common directory. The transfer manifest verifies tracked working-tree
+files, and two repositories can match that manifest while having different
+commit histories. Create any commits in the successor through
+`gbrain git commit-push` rather than copying the predecessor's ledger: a
+copied ledger gives `foreign_writers` the predecessor's covered-window start
+(`ledger_start`) when it checks the successor, so pre-existing local commits
+in the successor can read as foreign instead of uncovered.
+
 Live, young or foreign legacy locks block activation regardless of expiry. For
 exact dead same-host holders only, preview with
 `--cleanup-dead-local-locks --dry-run` and explicitly opt in on the reviewed
@@ -550,10 +562,14 @@ gbrain sources writer transfer accept default --brain host --self-transfer \
 directory deleted and recreated at its recorded path (a restore from backup, a
 container rebuilt without its volume, a Migration Assistant copy) keeps its
 path but not its inode and birth time, so every verb refused
-`recovery_required`, self-transfer included. Two deliberate exits exist, and
-neither relaxes anything else:
+`recovery_required`, self-transfer included. The recovery depends on which
+ownership records remain:
 
-- *Same path, new directory:* add `--confirm-relocated-root` to both
+- *Removed source, fresh clone at the same path:* the worktree can still be
+  reserved even though it has no source to transfer. Use a non-overlapping
+  path or review a brain-wide switch to classic mode. See
+  [unbound recreated root](../guides/write-refusals.md#unbound-recreated-root).
+- *Bound source, same path, new directory:* add `--confirm-relocated-root` to both
   self-transfer phases. It waives only the inode and birth-time comparison, and
   only when the token, brain id, worktree id, root and coordination path of the
   stamp and the **outside-root reservation** all agree; a copied in-root stamp

@@ -12,7 +12,7 @@
  * Not covered elsewhere: test/shadow-seed.test.ts covers the finished, budget and reseed paths; test/shadow-seed-cli.test.ts
  * runs the real executable; test/shadow-seed-pieces.test.ts drives the piece runner as a library.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,9 +21,11 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { loadRustAddon, type RustAddon } from '../src/core/rust-engine/addon-loader.ts';
 import { detectAddonTarget } from '../src/core/rust-engine/addon-target.ts';
 import { openRustStore } from '../src/core/rust-engine/store.ts';
+import { exitCodeForCode } from '../src/core/error-catalogue.ts';
 import { runEngineShadow, type EngineShadowDeps } from '../src/commands/engine-shadow.ts';
 import { takeLifecycleLock } from '../src/shadow/lifecycle-lock.ts';
 import { PGLITE_NO_CAP_WARNING } from '../src/shadow/seed-pieces.ts';
+import { seedProgressPath } from '../src/shadow/seed-progress.ts';
 import { readSeedRecord, seedRecordPath } from '../src/shadow/seed.ts';
 import { SHADOW_STATE_VERSION, shadowBrainKey, shadowDirFor, writeShadowState } from '../src/shadow/state.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -300,6 +302,63 @@ describe('stops', () => {
     });
   });
 
+  for (const withFormat of [true, false]) {
+    withAddon(`a partial seed without verified text rules refuses and keeps every byte${withFormat ? '' : ', also with no FORMAT file'}`, async () => {
+      await inHome(async (dir, run) => {
+        // A partial seed of this build: Ctrl-C after the first import call leaves a progress file beside the store.
+        let fire: (() => void) | null = null;
+        const first = await run(['seed'], {
+          seed: { onSignal: h => { fire = h; return () => { fire = null; }; }, exit: () => {}, pieceOptions: { faults: { afterImport: () => { fire?.(); } } } },
+        });
+        expect(first.code).toBe(130);
+        expect(existsSync(seedProgressPath(dir))).toBe(true);
+        // The same store directory now holds what an older build wrote: records at native format 7. The usual open of
+        // this build upgrades such a store in place, which the build that started the seed could then no longer open.
+        // Without FORMAT (a crash before it, or a deleted file) only the records say which format the store is at.
+        const store = join(dir, 'store');
+        const fixture = join(import.meta.dir, 'fixtures', 'shadow-format7-seed');
+        writeFileSync(join(store, 'records.redb'), readFileSync(join(fixture, 'records.redb')));
+        if (withFormat) writeFileSync(join(store, 'FORMAT'), readFileSync(join(fixture, 'FORMAT')));
+        else rmSync(join(store, 'FORMAT'));
+        const records = readFileSync(join(store, 'records.redb'));
+        const format = withFormat ? readFileSync(join(store, 'FORMAT')) : null;
+        const r = await run(['seed', '--json']);
+        // The loss this guards: a writable open first would have upgraded the records to this build's format.
+        expect(readFileSync(join(store, 'records.redb')).equals(records)).toBe(true);
+        if (format) expect(readFileSync(join(store, 'FORMAT')).equals(format)).toBe(true);
+        else expect(existsSync(join(store, 'FORMAT'))).toBe(false);
+        const doc = JSON.parse(r.out);
+        expect(doc.error).toMatchObject({ code: 'seed_progress_mismatch', reason: 'fingerprint_context_missing' });
+        expect(r.code).toBe(exitCodeForCode('seed_progress_mismatch', 'fingerprint_context_missing'));
+        expect(r.errLines.at(-1)).toContain('--restart');
+      });
+    });
+  }
+
+  // The known loss the PR names: an empty store an older build created before it wrote any seed progress is refused (the
+  // seed's open keeps the format number and never upgrades), and the refusal's fix, `gbrain engine shadow seed --restart`,
+  // clears it. This runs that exact command and shows the seed it starts then finishes.
+  withAddon('an empty store an older build created before any seed progress is refused, and seed --restart clears it and the seed then finishes', async () => {
+    await inHome(async (dir, run) => {
+      const store = join(dir, 'store');
+      mkdirSync(store, { recursive: true });
+      const fixture = join(import.meta.dir, 'fixtures', 'shadow-empty-store-format20');
+      for (const name of ['records.redb', 'FORMAT']) writeFileSync(join(store, name), readFileSync(join(fixture, name)));
+      expect(existsSync(seedProgressPath(dir))).toBe(false);
+      const records = readFileSync(join(store, 'records.redb'));
+      const refused = await run(['seed', '--json']);
+      expect(JSON.parse(refused.out).error).toMatchObject({ code: 'seed_progress_mismatch', reason: 'incompatible_build' });
+      expect(JSON.parse(refused.out).seed).toMatchObject({ store_format: 20, build_format: 25 });
+      expect(refused.errLines.at(-1)).toContain('gbrain engine shadow seed --restart');
+      expect(readFileSync(join(store, 'records.redb')).equals(records)).toBe(true);
+      const restarted = await run(['seed', '--restart']);
+      expect(restarted.code).toBe(0);
+      expect(restarted.err).toContain('--restart deleted the partial Rust store');
+      expect(readSeedRecord(dir)).not.toBeNull();
+      expect(JSON.parse(readFileSync(join(store, 'FORMAT'), 'utf8')).format_version).toBe(28);
+    });
+  });
+
   withAddon('two budget stops in a row that copy nothing say so and name the budget, not "run again"', async () => {
     await inHome(async (_dir, run) => {
       // The budget clock stands still until the first progress write, then jumps past the budget: preflight passes, no row is copied.
@@ -336,19 +395,24 @@ describe('stops', () => {
 describe('the budget covers sizing', () => {
   withAddon('a budget used up while the brain is being sized stops before the next count, and says no run can copy a row', async () => {
     let counted = 0;
+    let nowMs = 1_000;
     await inHome(async (dir, run) => {
-      const r = await run(['seed', '--json', '--budget-minutes', '0.001']);
-      expect(r.code).toBe(1);
-      const doc = JSON.parse(r.out);
-      expect(doc.error).toMatchObject({ code: 'seed_budget', reason: 'no_progress' });
-      expect(doc.error.suggestion).toStartWith('The budget ended before the brain was sized. Raise the budget');
-      expect(counted).toBe(1);
-      expect(existsSync(join(dir, 'store'))).toBe(false);
+      const clock = spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const r = await run(['seed', '--json', '--budget-minutes', '0.001']);
+        expect(r.code).toBe(1);
+        const doc = JSON.parse(r.out);
+        expect(doc.error).toMatchObject({ code: 'seed_budget', reason: 'no_progress' });
+        expect(doc.error.suggestion).toStartWith('The budget ended before the brain was sized. Raise the budget');
+        expect(counted).toBe(1);
+        expect(existsSync(join(dir, 'store'))).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
     }, () => view(primary, sql => {
       if (!/SELECT count\(\*\)::bigint AS n FROM/.test(sql)) return undefined;
       counted++;
-      const until = performance.now() + 120; // the first count outlasts the 60 ms budget
-      while (performance.now() < until) { /* a slow count */ }
+      nowMs += 120; // the first count outlasts the 60 ms budget without racing wall-clock setup
       return undefined;
     }));
   });

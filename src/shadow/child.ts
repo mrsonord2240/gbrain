@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { withCallerAccess, withSchemaVersion, type CallerAccess } from '../core/search/private-visibility.ts';
 import { openRustEngine, type RustEngineAddonHandle } from '../core/rust-engine.ts';
+import { markComparisonOnlyEngine } from '../core/rust-engine/store-members/private-provenance.ts';
 import type { RustAddon } from '../core/rust-engine/addon-loader.ts';
 import { loadRustEngineAddonOffline, type RustEngineAddonLoaderFn } from './addon.ts';
 import { RERUN_DEADLINE_MS } from './checks.ts';
@@ -256,6 +257,12 @@ async function openRustStore(
       throw Object.assign(new Error('opening the Rust store timed out'), { code: 'open_timeout' });
     }
     await connecting;
+    // The child's answers are comparison records, never answers a user sees: stamp the read engine comparison-only
+    // (private-provenance.ts) so the seeded-copy gate exempts its replays — a callerless excludePrivate replay on a
+    // seeded copy of a restricted brain must compare, not error. Only the shadow runner sets the stamp: this child,
+    // the write-compare child (write-compare-child.ts) and the shadow seed fixtures (test/helpers). No caller record,
+    // owner-IPC route or remote route can name it, set it, or forward it; a test double without a store is skipped.
+      markComparisonOnlyEngine(engine);
     if (!guard.same()) { // a reseed replaced the seed while this child opened: what it opened belongs to no seed it knows
       await engine.disconnect().catch(() => {});
       throw Object.assign(new Error('the seed changed while the store opened'), { code: 'seed_changed' });
@@ -280,14 +287,15 @@ async function openRustStore(
     const notYet = code === 'store_absent' || code === 'seed_absent' || code === 'rust_store_locked' || code === 'owner_unverified';
     if (code === 'store_admission_busy' || code === 'seed_changed') openTimedOut = true;
     else if (notYet && existsSync(journalPath(shadowDir))) openTimedOut = true;
-    // A store that holds no seed, another seed than seed.json names, one this build cannot read (`rust_store_unreadable`), or one that cannot be asked,
-    // is no transient state: the child stays up with no engine (it names no evidence epoch) and answers `unavailable`, and does not ask again until a
+    // A store that holds no seed, another seed than seed.json names, one this build cannot read (`rust_store_unreadable`), one an older build wrote
+    // that the admission could ask only through an open that would upgrade it (`format_upgrade_refused`), or one that cannot be asked, is no transient state: the child stays up with no engine (it names no evidence epoch) and answers `unavailable`, and does not ask again until a
     // reseed replaces the store.
     // An open that stayed pending past the deadline is unknown, not new: nothing was verified about the store, so it is refused like an
     // unverified one (no evidence epoch from seed.json), and the child goes quiet (`openTimedOut`) so its watchdog restarts it.
-    const wrongStore = code === 'store_unseeded' || code === 'store_seed_mismatch' || code === 'rust_store_unreadable' || code === 'store_unverified' || code === 'open_timeout';
+    const wrongFormat = code === 'format_upgrade_refused';
+    const wrongStore = code === 'store_unseeded' || code === 'store_seed_mismatch' || code === 'rust_store_unreadable' || wrongFormat || code === 'store_unverified' || code === 'open_timeout';
     const refused = code === 'store_admission_busy' || code === 'seed_changed' || notYet || wrongStore;
-    const refusedUnder = code === 'store_unseeded' || code === 'store_seed_mismatch' || code === 'rust_store_unreadable' ? { refusedUnder: startSeedId } : {};
+    const refusedUnder = code === 'store_unseeded' || code === 'store_seed_mismatch' || code === 'rust_store_unreadable' || wrongFormat ? { refusedUnder: startSeedId } : {};
     return { engine: null, unavailable: { outcome: 'error', reason: `open_failed:${classifyError(error).reason ?? 'unknown'}` }, openTimedOut, refused, retryable: notYet && !openTimedOut, seedChanged: guard.changed, ...refusedUnder };
   }
 }

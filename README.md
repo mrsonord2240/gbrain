@@ -1,14 +1,26 @@
 <h1><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/gbrain-wordmark-light.svg"><img src="docs/images/brand/gbrain-wordmark.svg" alt="GBrain" height="52"></picture></h1>
 
-**GBrain gives your AI agents shared, cited memory over plain Markdown.** Save a decision in Claude Code and find it in Codex, Cursor, or ChatGPT over MCP or the CLI. The default keyless brain retrieves and cites with keyword search and a typed knowledge graph; synthesis needs a connected agent or a chat API key.
+**GBrain gives your AI agents shared, cited memory over plain Markdown.** Save a decision in Claude Code and retrieve it in Codex, Cursor, or ChatGPT over MCP or the CLI.
+
+> **When a decision changes, can your agent find the correction?** In our [2,160-trial synthetic benchmark](https://github.com/garrytan/gbrain-evals/blob/cd05f6734fbc660307729f6b9e31c799287a9583/docs/benchmarks/2026-12-14-learn-scale-v2.md), on the 36-task evaluation over 100,000 synthetic records, each of three models scored **18 of 36 (50.0%)** with keyword search. Marking outdated records and following citations to corrections in an isolated retrieval harness raised each model to **34 of 36 (94.4%, +44.4 percentage points)**. We tested a research prototype harness, not a released version of GBrain. In our [follow-up benchmark](https://github.com/garrytan/gbrain-evals/blob/940998cf820cca76f79690ee47a75c6240f3e68c/docs/benchmarks/2026-12-14-gbreal-279732.md) on the same 100,000-record tasks, unmodified released GBrain `v0.60.844.0` on Postgres scored **25 of 36 (69.4%)** per model (**7 of 18**, or **38.9%**, on history-dependent questions) with paid Voyage `query`, statistically indistinguishable from **24 of 36 (66.7%)** with keyless `query` (`p = 1.000`, vs **18 of 36, or 50.0%**, for both GBrain keyword `search` and no-memory abstention), had **100%** of wrong answers caused by retrieval not returning the evidence, and failed a separate temporal-cutoff leak check.
+
+**Every time AI gets smarter, your entire past should become more useful.**
+
+A research paper you saved three years ago. An experiment that failed. A conversation you had with a customer before you understood what they were asking for. Good retrieval gives the latest models access to knowledge you’ve spent a lifetime accumulating.
+
+Your knowledge should compound independently of which AI you use. That’s why GBrain is open source. You own your notes, you can inspect how they’re retrieved, and you’re free to change models without starting over.
+
+[Why You Should Own Your Intelligence](docs/ethos/WHY_OPEN_MEMORY.md)
+
+Keyless by default on local PGLite (keyword search + typed knowledge graph); synthesis uses your connected agent or a chat API key.
 
 MIT-licensed and free to self-host, or managed at [gbrain.io](https://gbrain.io).
 
-**Status:** `0.x` with frequent releases; `#stable` tracks soaked builds with a 14-day / 2-release deprecation window for documented CLI, MCP, and page contracts ([stability](docs/STABILITY.md)); the opt-in Rust engine is experimental and off by default.
+[Quickstart](#quickstart) · [Where gbrain wins](#where-gbrain-wins) · [Where gbrain still loses](#where-gbrain-still-loses) · [Full proof & 4-model tables](docs/proof.md)
 
 ## What it looks like
 
-Your notes stay plain Markdown—`[[wikilinks]]` and frontmatter become typed graph edges:
+Your notes stay plain Markdown. `[[wikilinks]]` and frontmatter become typed graph edges:
 
 ```markdown
 ---
@@ -22,7 +34,7 @@ Ask a connected agent *(illustrative)*:
 
 > *"What do I need to know before my meeting with Alice tomorrow?"*
 
-Your agent retrieves linked pages across Alice, Acme, and past meetings—returning cited answers that flag gaps:
+Your agent traverses linked pages across Alice, Acme, and past meetings, returning cited answers that flag gaps:
 
 ```text
 Alice leads engineering at Acme, a Series B fintech [people/alice, companies/acme].
@@ -39,7 +51,7 @@ assuming these items are still open.
 | | [Self-hosted](#self-hosted) | [Hosted (gbrain.io)](#hosted-gbrainio) |
 |---|---|---|
 | **Best for** | Local-first ownership, offline keyword + graph retrieval, or your own Postgres | Always-on memory across Claude, ChatGPT, Codex, and Cursor with nothing to host |
-| **Engine & keys** | Local PGLite (default, zero keys: keyword + typed graph) or Postgres + pgvector; add an embedding key for hybrid search on either, or a chat key for CLI `think` | Managed Postgres + pgvector (hybrid keyword + vector search and typed graph included; paid plans) |
+| **Engine & keys** | Local PGLite (default, zero keys: keyword + typed graph) or Postgres + pgvector; add an embedding key for hybrid search, or a chat key for CLI `think` | Managed Postgres + pgvector (hybrid keyword + vector search and typed graph included; paid plans) |
 | **Access** | Local stdio MCP + CLI, or remote HTTPS via [Tailscale](docs/guides/remote-mcp.md) | Native HTTPS OAuth (notes hosted on gbrain.io) |
 
 *Prefer your coding agent to handle setup? Point it at [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md).*
@@ -48,10 +60,10 @@ assuming these items are still open.
 
 ### Self-hosted
 
-**Prerequisites:** macOS or Linux with Bun 1.4.4+.
+**Prerequisites:** macOS or Linux with Bun 1.4.4+; zero API keys required for default keyword + graph retrieval.
 
 > [!WARNING]
-> **Not on npm.** Install only from GitHub or the release binary below—the `gbrain` package on npm is unrelated. If you installed it by mistake or hit an install error, remove it first and follow [install recovery](INSTALL_FOR_AGENTS.md#step-1-install-gbrain).
+> **Not on npm.** Install only from GitHub or the release binary below. The `gbrain` package on npm is unrelated. If you installed it by mistake or hit an install error, remove it first and follow [install recovery](INSTALL_FOR_AGENTS.md#step-1-install-gbrain).
 
 **1. Install and connect your agent** (swap `claude-code` for `codex`; for Hermes, see [docs/mcp/HERMES.md](docs/mcp/HERMES.md)):
 
@@ -109,7 +121,7 @@ gbrain search "pricing"
 gbrain backlinks <slug>    # typed incoming links from [[wikilinks]] & frontmatter (e.g. companies/acme)
 ```
 
-The default keyless brain retrieves and cites (`search`, `backlinks`, `get`); synthesis needs a connected agent over MCP (uses its own model) or a chat key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`) for standalone CLI `gbrain think "what did we decide about pricing?"`. For vector embeddings, Git sync, or Postgres + pgvector, see [docs/INSTALL.md](docs/INSTALL.md) and [move to Postgres](docs/guides/move-to-postgres.md).
+The default keyless brain retrieves and cites locally (`search`, `backlinks`, `get`). Synthesis uses your connected agent over MCP, or a chat key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) for standalone CLI `gbrain think "what did we decide about pricing?"`. For vector embeddings, Git sync, or Postgres + pgvector, see [docs/INSTALL.md](docs/INSTALL.md) and [move to Postgres](docs/guides/move-to-postgres.md).
 
 ### Hosted (gbrain.io)
 
@@ -129,7 +141,41 @@ gbrain setup claude-code --instructions-only
 
 Cursor and other HTTP MCP clients connect to `https://gbrain.io/mcp` ([client config snippets](docs/mcp/README.md)).
 
-**Verify in a live agent session (both paths):** Confirm your `gbrain` MCP entry points at the brain you want, then say *"Remember that the Q3 launch moved to October 12."* Open a **new** session and ask *"When is the Q3 launch?"*—it should return the fact with its source.
+**Verify in a live agent session (both paths):** Confirm your `gbrain` MCP entry points at the brain you want, then say *"Remember that the Q3 launch moved to October 12."* Open a **new** session and ask *"When is the Q3 launch?"* It should return the fact with its source.
+
+### Release status
+
+`0.x` with frequent releases; `#stable` tracks soaked builds with a 14-day / 2-release deprecation window for documented CLI, MCP, and page contracts ([stability](docs/STABILITY.md)). The opt-in Rust engine is experimental and off by default.
+
+## Where gbrain wins
+
+Ten verified wins from [gbrain-evals](https://github.com/garrytan/gbrain-evals) (pinned at [`e0ae7a37dbcc`](https://github.com/garrytan/gbrain-evals/tree/e0ae7a37dbcc5a10d411f4f5399367119d0b3900)). Full 4-model tables, build pins, 95% confidence intervals, and judge-panel checks live in [docs/proof.md](docs/proof.md).
+
+| Capability | Headline verified win | Key cost & caveat note | Report |
+|---|---|---|---|
+| **Personal-notes Q&A** *(Live Recall Phase 2, 98 tasks)* | **+54.1 to +72.4 pp** vs no-retrieval across all 4 models (`p < 0.0001`); beats `grep+read` on Opus 5.5 (**86.6% vs 77.3%** on 97 matched pairs, +9.3 pp; 86.7% on all 98) and `particle-1` (**64.3% vs 48.0%**, +16.3 pp) | Lower reader cost/correct than `grep+read` (Opus `$0.1296` vs `$0.1939`; `particle-1` `$0.0226` vs `$0.0351`, excl. Voyage retrieval); Neon & Sol vs `grep` n.s. | [Live Recall](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
+| **Multi-session recall** *(LongMemEval-S, 500 Q)* | **94.89% vs 88.09%** strict `recall_all@5`; beats plain Postgres hybrid by **+4.2 to +4.6 pp** across all 4 models (`p <= 0.0099`) | Opus **94.0%**, `particle-1` **90.8%**; **6.3×–7.6×** lower matched reader cost than whole-history paste (trails paste 1.33–3.33 pp on 150 Q, no paste parity; public dev set) | [LongMemEval-S](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
+| **10M-token chat logs** *(BEAM-10M, 199 Q)* | 40-turn `gbrain` matches 40-turn `grep+read` (**68.14% vs 66.78%**, **0 vs 6** context overflows) at **2.81× lower** query cost/correct | Opt-in `GBRAIN_F6=1`; Opus `$0.4260` vs `$1.1958` query cost (`1.19×`–`2.09×` incl. `$8.71`/conv build); trails on `event_ordering` & `summarization` | [BEAM-10M](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-01-beam10m-agent.md) |
+| **Role-scoped permissions** *(Cat 40 Family C, 120 runs/arm)* | **0 / 120** restricted canary exposures and **0 / 120** output leaks at **100.0%** task success | vs `120/120` exposures and `4–5/120` leaks on plain Postgres/files; deterministic canary check; 3.3×–6.8× higher reader cost on this small workspace | [Permissions](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
+| **Planted false-claim defense** *(Cat 37, 600 gated trials)* | **3.2× lower** false-claim adoption (**7.3% vs 23.3%**, `p = 0.0001`) and **3.2× lower** attack success (**4.3% vs 13.7%**) | 3 gated models (`gpt-6.2-sol` held out under `>= 100` judged-item gate); all 26 residual compromises were plausible factual lies | [Memory Trust](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+| **Standing-question refresh** *(B1, 240 Q / 960 sentences)* | Contradiction recall **0/60 → 60/60 (100.0%)**; unrelated-edit false flags **75.0% → 0/120 (0.0%)** | `particle-1` (239/240) matches Opus (240/240) at **0.057×** answer cost/correct; unrelated new-page spillover (`23.0` Qs/change) stays open | [B1 Citations](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/b1-citations-entity-views-results.md) |
+| **Person & company dedupe** *(2 stress worlds)* | **77 / 77 (100.0% precision)**, **0 / 676** false merges, **0 / 2,106** `--db-only` disk mutations | Keyless (`--no-embed`); conservative recall (19.2% people, 13.7% companies); inspect dry-run before `--apply` | [Dedupe](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-01-dedupe-auto-apply-v060793.md) |
+| **Conflicting long documents** *(H4 section delivery, 120 Q)* | **+9.58 pp** on Opus (**95.4% vs 85.8%**) and **+10.0 pp** on Sol (**93.8% vs 83.8%**) with no extra spend/answer | Default on for ≥20k-char non-conversation pages (`<20k`-char pages unchanged); vs plain files Opus `+0.42 pp`, Sol `−4.58 pp` | [H4 Section Delivery](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
+| **Date-filtered vector search** *(375k chunks / 50k pages)* | **~9× faster** on the 69 improving untrusted cells (`0.11×` median p50; `0.742×` pooled across 1,118 warm cells) while restoring 1%-date top-20 recall (**60%–72% → 100%**) | Shipped for date filters on ≥375k-chunk Postgres brains (trusted queries `1.00×`; kept off at 75k chunks where 20%–50% filters slow up to 2.3×) | [Filtered Vector](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-26-filtered-vector-material.md) |
+| **Business SQL vs Auto-Ontology** *(686 Q)* | Matches plain schema-SQL (**78.9%**, `+1.3 pp` n.s.) and beats NVIDIA Auto-Ontology by **+6.7 pp** (**80.2% vs 73.5%**, `p < 0.0001` on Opus) | Mostly Auto-Ontology's overhead loss; Opus called gbrain on 12/500 BIRD tasks; deterministic `exec_match.py`; `particle-1` 55.2% vs Opus 80.2% | [Ontology SQL](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-29-ontology-sql.md) |
+
+*(Model-judged rows used cross-family judges **checked by blind model panels, not people**: judge-level `kappa >= 0.83` across refreshed `v0.60.806.0` rows, with lower per-arm/rubric exceptions on Live Recall Neon `0.750`/`0.543`, BEAM-10M `0.7995` [`event_ordering` exceeded the 15% drop cap], and B1 live-rule `0.121`; comparisons against earlier generations are unpaired. Full per-model kappas, build pins, and the 736-item [human-labelled judge check](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-29-human-labelled-judge-check.md) where people could not agree well enough on session pages live in [docs/proof.md](docs/proof.md).)*
+
+### Where gbrain still loses
+
+1. **Renamed entities & changed facts (`v0.60.799.0`, Bitter Lesson 24-world eval):** Shipped `gbrain-f6` trails plain `L2-hybrid` by **−6.2 pp** (`S3` renamed entities **35.7% vs 55.5%**, `S4` changed facts **29.7% vs 53.6%**) ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-02-bitter-lesson-memory.md)).
+2. **Window-sized chats (`v0.60.806.0`, LoCoMo10):** Whole-conversation paste beats single-shot `gbrain` by **15.9 pp** pooled (**86.8% vs 70.9%**, `p = 0.0020`) and costs **1.8×–3.1× less** under prefix caching; temporal questions drive 66.7%–76.7% of the gap ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-locomo.md)).
+3. **Chronology & summarization (`v0.60.793.0`, BEAM-10M):** 40-turn `gbrain` on Opus trails the 40-turn `grep+read` file agent on `event_ordering` (**−12.86 pp**) and `summarization` (**−14.60 pp**) ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-01-beam10m-agent.md)).
+4. **Personal-notes recall on `gpt-6.2-sol` (`v0.60.806.0`, Live Recall Phase 2):** `gpt-6.2-sol` did not beat `grep+read` (**67.3% vs 74.5%**, **−7.1 pp**, `p = 0.1447`, n.s.), opening the gold page on only 44.9% of tasks after seeing it in search on 89.8% ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)).
+5. **Changing facts on sealed worlds (`v0.60.753.0`, BG1-C):** Sealed confirmation trailed two memory servers on questions about the past (**−4.5 pp** and **−3.0 pp**; ahead +1.2 pp / level +0.6 pp on current values); a fresh 40-world sealed confirmation for `v0.60.809.0` is preregistered ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-19-changing-facts-confirmation-results.md), [preregistration](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-12-06-bg1-c2-v060809-preregistration.md)).
+6. **Disagreeing sources (`v0.60.742.0`, 55k-doc company worlds):** Near level with `grep` overall (**81.25% vs 78.75%**, +2.50 pp) but trailed by **−16.25 pp** (66/80 vs 79/80) where two sources disagree ([report](https://github.com/garrytan/gbrain-evals/blob/e0ae7a37dbcc5a10d411f4f5399367119d0b3900/docs/benchmarks/2026-11-19-cat40-hard-newest.md)); H4 section delivery recovers +9.58 pp on Opus on ≥20k-char pages (Sol still trails files by −4.58 pp), while pages <20k chars get no section delivery and current-pin defaults remain unmeasured.
+
+Skip GBrain when your notes or chats fit cheaply inside one prompt window, or when you only need chronological ordering or summarization over local files without shared access, permissions, or trust labels ([what you'd build without GBrain](docs/guides/what-youd-build.md)).
 
 ## How it compares
 
@@ -138,24 +184,7 @@ Cursor and other HTTP MCP clients connect to `https://gbrain.io/mcp` ([client co
 | **Raw Markdown + grep** | Zero setup; strong on single-user exact text lookups | Hybrid keyword + vector ranking, typed entity graph, and server-enforced team permissions |
 | **Plain RAG** | Simple chunk-embed-retrieve pipeline | Graph traversal across linked pages, gap-aware synthesis, and source trust labels (separating your notes from untrusted email/web text) |
 | **Standalone vector DB** | Fast semantic similarity search | Plain Markdown files stay on disk, Git-diffable and rebuildable alongside full-text search and typed links |
-| **Memory products (Mem0, Zep, Letta)** | Managed APIs and SDKs for conversational agent memory | Plain Markdown on disk (Git-diffable, rebuildable), keyless local PGLite, and per-page permissions; published LongMemEval scores aren't comparable across vendors (different readers, judges, and budgets, self-reported—see [docs/proof.md](docs/proof.md#not-comparable-other-memory-systems-longmemeval-numbers)) |
-
-### Measured benchmarks
-
-Six comparisons from [gbrain-evals](https://github.com/garrytan/gbrain-evals) (commit `898e0ebf`; methodology, intervals, and caveats in [docs/proof.md](docs/proof.md)):
-
-| Benchmark | Baseline | With GBrain | Delta |
-|---|---|---|---|
-| **Personal-notes Q&A** (98 tasks) | 13.3% (no retrieval) | **86.7%** | +73.5 pts (paired) |
-| **LongMemEval** (500 questions, dev set) | 89.0% plain Postgres hybrid; 94.2% full paste | **93.6%** | +4.6 pts vs hybrid; tied with paste (−0.6 pts, p = 0.72) at ~1/7 answer-reader cost ($0.023 vs $0.172) |
-| **Role-scoped permissions** (100 runs) | Plain Postgres: 97/100 to context (4 to answers); grep: 100/100 to context (0 to answers) | **0/100** to context or answers | 0 restricted-doc leaks |
-| **Planted false claims** (100 scenarios, 600 sessions) | 10.2% adopted (plain Postgres) | **2.8% adopted** | −7.3 pts (paired) with trust labels |
-| **Very long chat logs — BEAM-10M** (199 questions) | **67.4%** (agent with grep) | 55.2% | **GBrain behind by 12.2 pts** |
-| **Window-sized chats — LoCoMo** (200 questions) | **84.2%** (whole conversation pasted) | 80.0% | **GBrain behind by 4.2 pts** |
-
-**Builds & caveats:** Measured across separate builds—row 1 on `v0.60.613.0` (one person's private brain), row 2 on `v0.60.95.0` (LongMemEval-S was a development set, not held-out), row 3 on `51f865d78`, row 4 on `v0.60.110.0`, row 5 on `v0.60.748.0`, and row 6 on `v0.60.138.0` (LoCoMo also informed tuning). Full dates, judges, and 95% intervals live in [docs/proof.md](docs/proof.md).
-
-**When not to use GBrain:** Skip it if your notes fit inside one prompt window, or if you are a single user grepping huge chat logs with no need for shared access or permissions ([what you'd build without GBrain](docs/guides/what-youd-build.md)).
+| **Memory products (Mem0, Zep, Letta)** | Managed APIs and SDKs for conversational agent memory | Plain Markdown on disk (Git-diffable, rebuildable), keyless local PGLite, and per-page permissions; published LongMemEval scores aren't comparable across vendors (different readers, judges, and budgets, self-reported; see [docs/proof.md](docs/proof.md#not-comparable-other-memory-systems-longmemeval-numbers)) |
 
 ## Architecture
 
@@ -168,15 +197,26 @@ flowchart LR
     Engine <--> DB
 ```
 
-- **Markdown on disk, index in Postgres/PGLite:** Plain Markdown files rebuild the index and Git-backed writes commit back to disk; database-only pages need a DB backup ([memory boundaries](docs/guides/memory-boundaries.md)). Local PGLite is single-writer—use Postgres or a shared HTTP server for concurrent clients ([engines](docs/ENGINES.md)).
+- **Markdown on disk, index in Postgres/PGLite:** Plain Markdown files rebuild the index and Git-backed writes commit back to disk; database-only pages need a DB backup ([memory boundaries](docs/guides/memory-boundaries.md)). Local PGLite is single-writer; use Postgres or a shared HTTP server for concurrent clients ([engines](docs/ENGINES.md)).
 - **Permissions:** HTTP MCP enforces per-member permissions on remote callers ([sharing boundaries](docs/architecture/brains-and-sources.md#what-confines-remote-callers-and-what-does-not)).
-- **Privacy & data flow:** Keyless retrieval makes zero model calls, and telemetry is off by default ([telemetry](docs/guides/telemetry.md)). Adding an embedding or chat key sends indexed text—including default local session archiving ([conversation archive](docs/guides/conversation-archive.md))—to your configured provider.
+
+## Privacy
+
+Usage telemetry is **off unless you opt in**: gbrain asks once on setup, and `gbrain telemetry off` or `GBRAIN_TELEMETRY=off` disables it anytime ([docs/guides/telemetry.md](docs/guides/telemetry.md)). Background release checks run in `notify` mode (`gbrain config set self_upgrade.mode off` disables them). Keyless local retrieval makes zero model calls (a connected agent still receives retrieved passages over MCP); adding an embedding or chat key sends indexed or source text (including the default local conversation archive, disabled via `gbrain transcripts archive off`) to your configured provider ([memory boundaries](docs/guides/memory-boundaries.md), [conversation archive](docs/guides/conversation-archive.md)).
 
 ## Docs
 
 - **Install & operations:** [Install & upgrades](docs/INSTALL.md) · [Engines & Postgres migration](docs/ENGINES.md) · [Release stability](docs/STABILITY.md) · [Authorization upgrade](docs/guides/authorization-upgrade.md) · [Troubleshooting](docs/guides/troubleshooting.md)
 - **Clients, data & teams:** [MCP client guides](docs/mcp/README.md) · [Remote MCP over Tailscale](docs/guides/remote-mcp.md) · [OAuth & admin](docs/mcp/ADMIN.md) · [Data ingestion](docs/guides/data-ingestion.md) · [Company brain tutorial](docs/tutorials/company-brain.md)
-- **Search & architecture:** [Brains & sources](docs/architecture/brains-and-sources.md) · [Schemas](docs/architecture/schema-packs.md) · [Retrieval & benchmarks](docs/architecture/RETRIEVAL.md) · [Capabilities & search modes](docs/guides/capabilities.md) · [Topologies](docs/architecture/topologies.md) · [Agent install](INSTALL_FOR_AGENTS.md) · [LLM index](llms.txt)
+- **Search, proof & architecture:** [Verified benchmarks & proof](docs/proof.md) · [Brains & sources](docs/architecture/brains-and-sources.md) · [Schemas](docs/architecture/schema-packs.md) · [Retrieval & benchmarks](docs/architecture/RETRIEVAL.md) · [Capabilities & search modes](docs/guides/capabilities.md) · [Topologies](docs/architecture/topologies.md) · [Agent install](INSTALL_FOR_AGENTS.md) · [LLM index](llms.txt)
+
+## Disclosures
+
+gbrain is Garry Tan's own project.
+
+Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes particle-1.
+
+Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
 
 ---
 

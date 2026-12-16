@@ -28,11 +28,12 @@ impl Brain {
         &self,
         env: &'env Env,
         items: Option<Value>,
+        refresh: Option<Value>,
     ) -> napi::Result<Object<'env>> {
         self.run(env, move |s| {
             let items: Vec<gbrain_store::link_queries::DerivedItem> =
                 arg(items, "replaceDerivedLinks items")?;
-            s.replace_derived_links(&items)
+            s.replace_derived_links_with_refresh(&items, &arg(refresh, "relationship refresh")?)
         })
     }
 
@@ -358,16 +359,18 @@ impl Brain {
         })
     }
 
-    /// `wordLexemes(words)`: `[{ w, lexemes }]`.
+    /// `wordLexemes(words, config?)`: `[{ w, lexemes }]`; `config` is the text search
+    /// configuration (absent: `english`).
     #[napi]
     pub fn word_lexemes<'env>(
         &self,
         env: &'env Env,
         words: Option<Value>,
+        config: Option<String>,
     ) -> napi::Result<Object<'env>> {
         self.run(env, move |s| {
             let words: Vec<String> = arg(words, "wordLexemes words")?;
-            s.word_lexemes(&words)
+            s.word_lexemes(&words, config.as_deref())
         })
     }
 

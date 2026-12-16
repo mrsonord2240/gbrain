@@ -71,7 +71,7 @@ struct Batch {
     /// Per page: rows in scope, rows past the prefilter, rows deleted.
     pages: PageWork,
     /// The derivation keys the batch visited (read by the tests that bound it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call this today"))]
     visited: usize,
 }
 
@@ -186,14 +186,16 @@ fn judge(
     if !swept(read, d, page, *occurrence, rewritten)? {
         return Ok((false, false, false));
     }
+    let matcher = crate::trust::fingerprint::WithdrawalMatcher::load(read)?;
     let candidate = has_words(
+        &matcher,
         &format!("{} {}", sql_text(&d.output), sql_text(&d.receipt)),
         &record.patterns,
     );
     Ok((
         true,
         candidate,
-        candidate && holds_claim(d, &record.needles, &record.patterns),
+        candidate && holds_claim(&matcher, d, &record.needles, &record.patterns),
     ))
 }
 
@@ -438,6 +440,42 @@ mod tests {
             visited.iter().sum::<usize>(),
             2 * 3000 + visited.len().saturating_sub(2 * 3000 / cap + 2)
         );
+    }
+
+    #[test]
+    fn hiding_derived_pages_notes_each_page_on_the_sweeps_of_its_source() {
+        let store = crate::test_support::store();
+        let meta: SegmentedPageMeta = args(json!({ "type": "note", "title": "a" }));
+        let shell = |slug: &str| {
+            store
+                .create_segmented_page_shell(slug, &meta, &args(json!({ "sourceId": "default" })))
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap()
+        };
+        let (live, hidden) = (shell("notes/live"), shell("notes/hidden"));
+        store
+            .record_derivation_purge_row(&args(json!({ "requestId": "d0000000-0000-4000-8000-0000000000d1", "sourceId": "default",
+                "needles": [" alice likes tea "], "patterns": ["%alice%likes%tea%"], "pageIds": [] })))
+            .unwrap();
+        store
+            .soft_delete_page("notes/hidden", Some("default"))
+            .unwrap();
+        let noted = |store: &Store| {
+            records_of_source(&*store.read().unwrap(), "default").unwrap()[0]
+                .noted
+                .clone()
+        };
+        assert_eq!(noted(&store), vec![hidden as u64]);
+        // `softDeleteDerivedPages` hides the page the same way, so the sweep checks it again too; a page it finds
+        // hidden already is not newly in scope.
+        let hide = |ids: &[i64]| {
+            store
+                .soft_delete_derived_pages(&args(json!({ "ids": ids, "sourceId": "default" })))
+                .unwrap()
+        };
+        assert_eq!(hide(&[live, hidden]).len(), 2);
+        assert_eq!(noted(&store), vec![hidden as u64, live as u64]);
     }
 
     #[test]

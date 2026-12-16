@@ -6,20 +6,15 @@
 import { finishCliTeardown } from '../../core/cli-force-exit.ts';
 import { loadConfig } from '../../core/config.ts';
 import type { BrainEngine } from '../../core/engine.ts';
+import { withEngineScope } from '../../core/engine-scope.ts';
 import type { CliDispatchContext } from '../command-table.ts';
 
 export async function run(args: string[], ctx: CliDispatchContext): Promise<void> {
   const { connectEngine } = ctx;
-  // Dream mirrors doctor's pattern: filesystem phases run without a DB,
-  // so an engine connection failure doesn't stop them. runCycle honestly
-  // reports DB phases as skipped when engine is null. v0.41.13 (#1422):
-  // bind + surface the error on stderr so the user knows WHY DB phases
-  // were skipped instead of seeing a silent "lint + backlinks done"
-  // and assuming the cycle actually ran. Pre-fix, foxhoundinc reported
-  // the cycle exiting 0 on PostgreSQL with every DB phase silently no-op.
-  // A configured brain that can't be reached is a failed cycle once those
-  // phases finish: a scheduled run must not read as success. With no
-  // config there is no database to miss, so that run stays exit 0.
+  // Filesystem phases still run when the DB is unreachable so operators get
+  // local lint/backlink signal, but a configured brain whose database failed
+  // to connect marks the cycle failed (exit 1, reason: database_unreachable)
+  // rather than exiting 0 with "Brain is healthy" (#10053).
   const { runDream, enforceDreamDailyCap } = await import('../../commands/dream.ts');
   // Fork: refuse past the daily cap before opening any DB connection.
   enforceDreamDailyCap(args);
@@ -37,7 +32,12 @@ export async function run(args: string[], ctx: CliDispatchContext): Promise<void
     );
   }
   try {
-    await runDream(eng, args, { databaseUnreachable });
+    const connected = eng;
+    if (connected) {
+      await withEngineScope(connected, () => runDream(connected, args, { databaseUnreachable }));
+    } else {
+      await runDream(eng, args, { databaseUnreachable });
+    }
   } finally {
     // #1471 invariant tripwire (the dream-cycle owner): `eng` created the
     // module singleton (first module connector) and is torn down LAST,

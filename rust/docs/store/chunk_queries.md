@@ -17,12 +17,16 @@ methods in `rust/crates/gbrain-napi/src/families/chunk_queries.rs` and the membe
 | `findCodeDefinitions`, `listSymbolTypesForName`, `findCodeRefChunks` | served; a trust or flag scope refuses |
 | `codeChunksExist`, `currentCodeChunksExist` | served |
 | `listQualifiedSymbolNames(sourceId, symbol, { match, limit })` | served |
+| `listSymbolLanguages(sourceId, qualified)` | served (`chunk_queries/walk_reads.rs`); the code walk's language gate: distinct languages of served live pages' chunks that define the name, byte order, any `page_kind` |
+| `listSupportedChunkIds(chunkIds, languages)` | served (`walk_reads.rs`); any stored chunk row, in id order, as the SQL reads |
+| `listSymbolChunkIds(lookup, symbols, sourceId?)` | served (`walk_reads.rs`, input `{ symbols, sourceId, limit: 50 }`); the two-pass walk's near-symbol anchors and unresolved edge targets: any stored chunk row, ordered by the page's source and slug (bytes), then chunk index, then id, as the SQL statements order them, so the 50 kept past the limit are the same on every engine |
+| `listWalkChunkRows(chunkIds)` | served (`walk_reads.rs`); the structural walk's hydration: the visible chunks among the ids (a served page; `visible_chunks`, the `chunkVisibleFilter` generation rule) with their pages; the member returns them in the ids' order |
+| `readReindexSpendInputs(chunkerVersion, type)` | served (`walk_reads.rs`); see `remediation-records.md` |
 | `countOversizedEmbedSkips`, `countOrphanChunks`, `countCodeChunkPages` | served |
 | `listWithdrawalChunks`, `deleteChunksForPages` | served |
 | `listContextualModeCandidates(sourceIds)` | served |
 | `resolveFrozenHits(hits, scope)` | served; a safe-chunk, trust or flag scope refuses |
-| `readSegmentRegions(hits)` | served; Rust-only optional member (search dedup's `segmentRegions`) |
-| `resolveFrozenHits(hits, scope)` | served |
+| `readSegmentRegions(hits)` | served on Rust and SQL engines; resolves pages from chunk IDs (search dedup's `segmentRegions`) |
 | `hasUnsealedPages({ sourceId?, sourceIds?, excludePrivate?, types?, excludeSlugPrefixes? })` | served; true when a live page in scope is below the safe-chunk fence (`chunker_version < 4`, or none recorded) |
 
 On `getChunkPage` and `getChunkWindows`, `excludePrivate: true` applies the store page policy (`storePagePolicy`, the
@@ -132,8 +136,8 @@ the page projection, repair contextual-mode and evidence delivery. Each answers 
 - `countOversizedEmbedSkips(maxBytes)` counts live pages with `embed_skip.reason = 'oversized'` and a body of at most
   `maxBytes` bytes, and how many of them have no chunk row. `countOrphanChunks` counts chunk rows whose page id names
   no page. `countCodeChunkPages` counts the chunks with no symbol name and no language on live `type: code` pages.
-- `listWithdrawalChunks` lowers each chunk's text as Postgres `lower()` does and keeps a chunk when every pattern of
-  some key for its page (subject `*` or the page slug) matches, by chunk id after the cursor.
+- `listWithdrawalChunks` lowers each chunk's text with the store's validated fingerprint context and keeps a chunk when
+  every pattern of some key for its page (subject `*` or the page slug) matches, by chunk id after the cursor.
 - `deleteChunksForPages` removes every chunk of the named pages and seals nothing. `deleteChunksExcept` keeps the
   seal.
 - `listContextualModeCandidates` lists live markdown pages of the named sources with no contextual retrieval mode,
@@ -143,12 +147,22 @@ the page projection, repair contextual-mode and evidence delivery. Each answers 
   that chunk, any other id joins chunk index 0, and a page that holds no such chunk gives a row with NULL chunk
   columns. Only a chunk of the live body joins (`chunkGenerationFilter`): a chunk whose occurrence a deferred retire
   closed has no live manifest row, so a hit on it reads no chunk.
-- `readSegmentRegions` takes `{ pageId, chunkId }` hits and answers `{ chunk_id, byte_start }` per hit whose chunk is
-  visible at its page's live body generation on a segmented page that is sealed or carries the activation projection
-  revision, with `byte_start` the stored start of the chunk's live occurrence, in chunk-id order. Each hit names its
-  page because the store has no chunk-id index, so the read opens only those pages. The SQL engines do not define the
-  member: `segmentRegions` (`src/core/search/dedup.ts`) reads the same rows there through `keywordBoundedRead`, which
-  refuses on Rust as raw SQL. Pinned by `test/engine-parity/segment-regions.test.ts`.
+- `readSegmentRegions` takes `{ chunkId, pageId? }` hits. `pageId` is optional legacy caller metadata and does not
+  select the page. The keyed chunk-ID index identifies the page from the chunk row, so the read opens only pages
+  that hold the requested chunks. The member answers `{ chunk_id, byte_start }` per chunk visible at its page's live
+  body generation on a segmented page that is sealed or carries the activation projection revision. `byte_start`
+  is the stored start of the chunk's live occurrence; rows use chunk-ID order. The SQL engines implement the same
+  member inside `keywordBoundedRead`. Pinned by `test/engine-parity/segmented-page-reads-direct.test.ts`.
+
+## get_page's chunk reads
+
+- `readWindowChunk(chunkId, pageId)` (`chunk_queries/window_reads.rs`): the text chunk a `get_page` `body: 'window'`
+  read with `around_chunk_id` centers on, as `{ chunk_text, chunk_source, occurrence_id, projected_byte_start,
+  projected_byte_end }`, or null. `countPageChunks(pageId)`: `{ total, embedded }` for a `body: 'none'` read of an
+  unsegmented page. Both read the chunks of the page's live body (`chunkGenerationFilter`, `chunks::in_live_body`),
+  as `src/core/engine-sql/page-window-chunks.ts` runs them on PGLite and Postgres; a page id with no page reads as no
+  chunks. `occurrence_id` is null on an inline chunk; a span end is null when the chunk has none. `embedded` counts
+  chunks with `embedded_at` set. Pinned by `test/engine-parity/page-window-chunk-reads.test.ts`.
 
 ## Known differences
 

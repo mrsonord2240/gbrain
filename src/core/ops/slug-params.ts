@@ -24,12 +24,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizeSlug, withStoredSlug } from '../utils.ts';
 import { isEngineCapabilityRefusal } from '../engine-capability-refusal.ts';
 import { storedWriteSlug } from '../persistence/legacy-slug-put.ts';
-import { SCAN_KEY_SQL, SPELLING_KEY_SQL, spellingKeys } from '../slug-spelling-key.ts';
+import { spellingKeys } from '../slug-spelling-key.ts';
+import { STORED_SPELLINGS_PAGE } from '../engine-sql/slug-spellings.ts';
 import type { Page } from '../types.ts';
-import { opError, type Operation } from './contract.ts';
-import { federatedSearchScope, parseSourceIdParam, sourceScopeOpts } from './context.ts';
+import { opError, type Operation, type OperationError } from './contract.ts';
+import { federatedSearchScope, pageNotFoundError, parseSourceIdParam, sourceScopeOpts } from './context.ts';
 import { readFix } from './op-fix.ts';
 import { isPrivatePageForCaller, resolveExcludePrivatePages } from '../search/private-visibility.ts';
+import { inspectSlugLineAnchor } from '../line-anchors.ts';
 
 export const SLUG_PARAMS: Readonly<Record<string, readonly string[]>> = {
   // page reads
@@ -163,6 +165,20 @@ export function legacySpellings(slug: string): string[] {
 const distinct = (values: readonly string[]): string[] => [...new Set(values)];
 const spellingKind = (s: string): string => `${s === s.normalize('NFC') ? 'composed' : 'decomposed'}${s === s.toLowerCase() ? '' : ', with capitals'}`;
 
+function asSentMiss(ctx: Ctx, op: string, params: Params, chosen: Params, verified: unknown, asSent: unknown): unknown {
+  if (op !== 'get_page' || typeof params.slug !== 'string' || (asSent as OperationError)?.fix) return asSent;
+  const retry = (verified as OperationError)?.fix?.mcp;
+  if (retry?.tool !== 'get_page' || retry.arguments.include_deleted !== true || retry.arguments.slug !== chosen.slug) return asSent;
+  const { source_id, known_as_of, min_trust, body } = retry.arguments;
+  return pageNotFoundError(ctx, params.slug, {
+    includeDeleted: false, softDeletedExists: true,
+    sourceIdParam: typeof source_id === 'string' ? source_id : undefined,
+    knownAsOf: typeof known_as_of === 'string' ? known_as_of : undefined,
+    minTrust: typeof min_trust === 'string' ? min_trust : undefined,
+    body: typeof body === 'string' ? body : undefined,
+  });
+}
+
 /** The other spellings of a prefix param that hold pages, as the engine option `key` (nothing when only one does). */
 export function alsoPrefixes<K extends string>(key: K, prefix: string): { [P in K]?: string[] } {
   const [, ...also] = legacySpellings(prefix);
@@ -195,19 +211,13 @@ function readScope(ctx: Ctx, op: string, params: Params): { sourceId?: string; s
  */
 async function storedSpellings(ctx: Ctx, normalized: string, scope: { sourceId?: string; sourceIds?: string[] }, skip: readonly string[]): Promise<string[]> {
   const keys = spellingKeys(normalized);
-  const args: unknown[] = keys ? [keys] : [normalized.replace(/[^a-z0-9]/g, '')];
-  const match = keys ? `${SPELLING_KEY_SQL} = ANY($1::text[])` : `${SCAN_KEY_SQL} = $1`;
-  let scoped = '';
-  if (scope.sourceIds) { args.push(scope.sourceIds); scoped = `AND source_id = ANY($${args.length}::text[])`; }
-  else if (scope.sourceId !== undefined) { args.push(scope.sourceId); scoped = `AND source_id = $${args.length}`; }
-  args.push('');
+  const key = normalized.replace(/[^a-z0-9]/g, '');
   const found = new Set<string>();
-  for (;;) {
-    const rows = await ctx.engine.executeRaw<{ s: string }>(
-      `SELECT DISTINCT slug COLLATE "C" AS s FROM pages WHERE ${match} ${scoped} AND slug COLLATE "C" > $${args.length} ORDER BY s LIMIT 200`, args);
-    for (const { s } of rows) if (!skip.includes(s) && normalizeSlug(s) === normalized) found.add(s);
-    if (rows.length < 200) return [...found].sort();
-    args[args.length - 1] = rows[rows.length - 1]!.s;
+  for (let after = '';;) {
+    const rows = await ctx.engine.readStoredSlugSpellings(key, scope, after, keys);
+    for (const s of rows) if (!skip.includes(s) && normalizeSlug(s) === normalized) found.add(s);
+    if (rows.length < STORED_SPELLINGS_PAGE) return [...found].sort();
+    after = rows[rows.length - 1]!;
   }
 }
 
@@ -220,7 +230,7 @@ async function storedSpellings(ctx: Ctx, normalized: string, scope: { sourceId?:
  * offered along with the chosen one; a spelling that is another page's never is. Only the op's own source scope and privacy
  * gate are probed, so a page the caller cannot read never decides a spelling or shows up in an ambiguity message.
  */
-async function chooseSpelling(ctx: Ctx, op: string, params: Params, raw: string, normalized: string): Promise<{ slug: string; slugs: string[] }> {
+async function chooseSpelling(ctx: Ctx, op: string, params: Params, raw: string, normalized: string, allowLineAnchor = true): Promise<{ slug: string; slugs: string[] }> {
   const lowered = raw.toLowerCase();
   const order = distinct([raw, lowered, normalized]);
   try {
@@ -262,6 +272,14 @@ async function chooseSpelling(ctx: Ctx, op: string, params: Params, raw: string,
     }
     if (liveOthers.length > 1) throw ambiguousSpelling(op, raw, liveOthers[0]!, liveOthers[1]!);
     if (liveOthers.length === 1) return { slug: liveOthers[0]!, slugs: [liveOthers[0]!] };
+    if (allowLineAnchor && op === 'get_page' && params.as_of === undefined && params.known_as_of === undefined) {
+      const parsed = inspectSlugLineAnchor(raw);
+      if (parsed.kind === 'anchor') {
+        const suffix = raw.slice(parsed.anchor.baseSlug.length);
+        const basePick = await chooseSpelling(ctx, op, params, parsed.anchor.baseSlug, normalizeSlug(parsed.anchor.baseSlug), false);
+        return { slug: basePick.slug + suffix, slugs: basePick.slugs.map(s => s + suffix) };
+      }
+    }
     const deleted = order.find(visible);
     if (deleted !== undefined) return { slug: deleted, slugs: offered(deleted) };
   } catch (err) {
@@ -343,7 +361,7 @@ export function withNormalizedSlugParams(op: Operation, handler: Operation['hand
           if (retry === params && (again as { code?: unknown } | null)?.code === 'page_not_found') asSent = again;
         }
       }
-      throw asSent;
+      throw asSentMiss(ctx, op.name, params, chosen, err, asSent);
     }
   };
 }

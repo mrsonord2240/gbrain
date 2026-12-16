@@ -210,6 +210,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'malformed_path_pages',
   'memory_writeback',
   'core_memory',
+  'compiled_context_withdrawal_stale',
+  'compiled_context_withdrawal_hygiene',
   'grade_confidence_drift',
   'graph_coverage',
   'graph_signals_coverage',
@@ -522,6 +524,7 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'content_drift_sweep',
   'connector_account_mismatch',
   // GST-3216: owner identifiers and the owner page (doctor/checks/owner-identity.ts).
+  'brain_audience',
   'owner_identity',
   // #5157: queued jobs from before the v0.50 authority cutover block every worker.
   'legacy_job_authority',
@@ -672,6 +675,7 @@ export const PAGE_CHECK_LEVELS: ReadonlyMap<string, 'warn' | 'fail'> = new Map([
   ['dream_paid_loop', 'warn'],
   ['dream_write_deferred', 'warn'],
   ['embedding_restamp_stalled', 'warn'],
+  ['extract_health', 'fail'],
 ]);
 
 export const PAGE_CHECK_NAMES: ReadonlySet<string> = new Set(PAGE_CHECK_LEVELS.keys());

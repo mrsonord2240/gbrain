@@ -1,5 +1,8 @@
+import type { SyncCheckpointAdvance } from '../../engine-sql/sources.ts';
 /** Source members (BrainEngine listAllSources, updateSourceConfig, getSource, listSourceLocalPaths, getSourceStrictness). */
 import type { SourceDetailRow, SourceRow } from '../../engine.ts';
+import type { ImportOriginDirRow, SlugSampleRow } from '../../engine-sql/sources.ts';
+import type { StoredSpellingScope } from '../../engine-sql/slug-spellings.ts';
 import { toSource, withDates } from '../store-codec.ts';
 import { storeCall, takeOptions, type StoreMember } from './common.ts';
 
@@ -27,3 +30,25 @@ export const getSourceStrictness: StoreMember<[sourceId: string], boolean> = (br
 /** Sets the source's last sync time to the store clock; false for an unknown source, which changes nothing. */
 export const markSourceSynced: StoreMember<[sourceId: string], boolean> = (brain, sourceId) =>
   storeCall({ member: 'markSourceSynced', sourceId }, () => brain.markSourceSynced(sourceId, {}));
+
+/** The duplicate-import check's reads (engine-sql/sources.ts `listImportOriginDirs`): rows in (source, directory) byte order. */
+export const listImportOriginDirs: StoreMember<[excludeSourceId: string], ImportOriginDirRow[]> = async (brain, excludeSourceId) =>
+  (await storeCall({ member: 'listImportOriginDirs' }, () => brain.listImportOriginDirs(excludeSourceId))) as ImportOriginDirRow[];
+
+export const sampleImportedDirSlugs: StoreMember<[sourceId: string, dirUris: string[]], SlugSampleRow[]> = async (brain, sourceId, dirUris) =>
+  (await storeCall({ member: 'sampleImportedDirSlugs', sourceId }, () => brain.sampleImportedDirSlugs(sourceId, dirUris))) as SlugSampleRow[];
+
+export const sampleDefaultHashTwinSlugs: StoreMember<[targetSourceId: string], SlugSampleRow[]> = async (brain, targetSourceId) =>
+  (await storeCall({ member: 'sampleDefaultHashTwinSlugs', sourceId: targetSourceId }, () => brain.sampleDefaultHashTwinSlugs(targetSourceId))) as SlugSampleRow[];
+
+export const advanceSyncCheckpoint: StoreMember<[input: SyncCheckpointAdvance], { advanced: boolean; pinnedSlugMode: string | null }> = (brain, input) =>
+  storeCall({ member: 'advanceSyncCheckpoint', sourceId: input.sourceId }, () => brain.advanceSyncCheckpoint({
+    sourceId: input.sourceId, incarnation: input.incarnation, commit: input.commit, from: input.from,
+    acceptAtCommit: input.acceptAtCommit, slugMode: input.slugMode, keepPinnedSlugMode: input.keepPinnedSlugMode,
+  })) as Promise<{ advanced: boolean; pinnedSlugMode: string | null }>;
+
+
+/** A scalar slug read's stored-spelling scan. */
+export const readStoredSlugSpellings: StoreMember<[key: string, scope: StoredSpellingScope, after: string, keys?: readonly string[] | null], string[]> = (brain, key, scope, after, keys) =>
+  storeCall({ member: 'readStoredSlugSpellings', ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}) }, () =>
+    brain.readStoredSlugSpellings(key, scope.sourceId ?? null, scope.sourceIds ? [...scope.sourceIds] : null, after, keys ? [...keys] : null)) as Promise<string[]>;

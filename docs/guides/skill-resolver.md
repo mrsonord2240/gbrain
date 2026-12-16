@@ -12,7 +12,7 @@ model.
   `gbrain setup <claude-code|codex|hermes> --skill-loading resolve` (OpenClaw and
   Pi: the plugin and extension below; Cursor: pinned skills only, below).
   Setup writes nothing for it otherwise.
-- **Words, plus meaning when the brain can embed.** Word matching (BM25F v3)
+- **Words, plus meaning when the brain can embed.** Word matching (BM25F v4)
   over each skill's core fields (name, description, first 4 KB of body),
   disjunctive trigger and routing phrases, and per-file bounded
   `references/*.md` child docs, done on the machine. When the brain has an embedding
@@ -85,7 +85,7 @@ One catalog per skill set. Names are 1-64 characters of `a-z`, `0-9`, `_` and
   Each ranks with its own variant; the session's no-repeat set and budget are
   shared.
 
-The ranker variant (v3, tokenizer `gbrain-skill-lex-v2`) is chosen per
+The ranker variant (v4, with backward-compatible v3 index reads; tokenizer `gbrain-skill-lex-v2`) is chosen per
 catalog: **T** when at least 25% of skills carry triggers or routing rows, else
 **D**. Both variants score each trigger or routing phrase and each
 `references/*.md` child doc as its own candidate with IDF phrase coverage and
@@ -332,7 +332,10 @@ loads the library only from `~/.gbrain/lib`, owned by the gateway's user, not
 writable by others and matching the recorded sha256.
 
 Flipping modes or knobs only rewrites the state file, which the plugin reads
-on its next turn, so no OpenClaw command runs and the gateway does not reload:
+without restarting OpenClaw or tearing down its warm worker thread. Metadata-only
+state rewrites keep the existing warm worker running, and library updates pre-warm
+a replacement worker asynchronously before swapping atomically with bounded
+cleanup of the old worker so active turns never hit a cold respawn inside the deadline:
 
 - `--skill-loading shadow`: rank and log what would have been suggested
   (`would_suggest`), inject nothing. Use it to measure before going live.
@@ -423,6 +426,7 @@ channel context does not contradict, and no `senderIsOwner: false`), else
 `false`. The line never names the sender. A line with `brief: true` delivered the session-start
 brief, and worker index rebuilds record `rebuild_cause` (`skill_changed_hook`,
 `missing_index`, `incompatible_index`, `file_mtime_changed`, `version_mismatch`,
+`bundled_content_changed`, `picker_prompt_changed`, `tokenizer_changed`,
 `vectors_changed`, `audiences_missing`, `index_publishing`, `index_stale`;
 background refreshes for stale conversation pins log `stale_pins`),
 debouncing and coalescing bursts per catalog (while running immediate rebuilds
@@ -1031,7 +1035,7 @@ floor either). The ranker has no score threshold of its own; `top_gate`
 (below) empties the block when the best match is weak. Each suggestion's `match_strength` says how it matched
 (`named` in the turn, `picked` by the model picker, else the first of `name`,
 `triggers`, `routing`, `description`, then `vector` for a skill found by
-meaning alone, then `body`). `min_match_strength` (`--min-match`) filters
+meaning alone, then `body`, or `composed` when expanded as a skill dependency). `min_match_strength` (`--min-match`) filters
 candidates: weaker matches are dropped before the cut to `top_k` and the
 stronger ones still fill the block, so `description` drops body-only matches.
 It is not a gate: in a large catalog some skill almost always matches a
@@ -1181,8 +1185,11 @@ machine; see [Skill vectors](#skill-vectors) and
 
 The hook lane also writes `$GBRAIN_HOME/.gbrain/skill-surfaced.json`, outside
 `skill-index/`: the names of the skills it surfaced and the UTC day, plus the
-days it ran for each harness; never turn text. `gbrain skills candidates`
-reads it ([skill-development.md](skill-development.md#check-a-skill-before-it-goes-live)).
+days it ran for each harness; never turn text. From plugin code 18 on, the
+OpenClaw plugin also writes `$GBRAIN_HOME/.gbrain/skill-activated.json`: the
+names of the skills an agent read on a turn that was not automated, and the
+UTC day; never turn text. `gbrain skills candidates`
+reads both ([skill-development.md](skill-development.md#check-a-skill-before-it-goes-live)).
 
 The block never echoes the user's text. Summaries (each skill's description
 cut at 120 characters, the `summary` field) are catalog text, so they are
@@ -1482,7 +1489,8 @@ not withdraw the owner's context on another person's turn, and before
 version 8 it counts a main or direct session as the owner's from the sender
 id alone, without the trigger and chat checks, and before version 10 its turn
 lines do not say `owner_sender` and a verified owner sender's group turns get
-no owner-only suggestions. This happens when only the state was refreshed
+no owner-only suggestions, and before version 18 it does not record skill
+activations in `skill-activated.json`. This happens when only the state was refreshed
 (`--skills-index-only`, which the plugin runs on its own after a gbrain
 upgrade), or when the files are new but the gateway has not restarted since
 (doctor reads the version each logged turn ran). Rerun the `gbrain setup

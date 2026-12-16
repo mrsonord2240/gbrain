@@ -11,6 +11,7 @@ import { FOUNDATION_MEMBERS } from './members/foundation.ts';
 import { PAGES_MEMBERS } from './members/pages.ts';
 import { CONTENT_MEMBERS } from './members/content.ts';
 import { FACTS_MEMBERS } from './members/facts.ts';
+import { DOCTOR_MEMBERS } from './members/doctor.ts';
 import { CYCLE_MEMBERS } from './members/cycle.ts';
 import { PERSISTENCE_MEMBERS } from './members/persistence.ts';
 import { ACCESS_MEMBERS } from './members/access.ts';
@@ -27,6 +28,18 @@ export const RUST_ENGINE_MEMBERS = {
   disconnect: 'implemented',
   reconnect: 'implemented',
   registerBeforeDisconnect: 'implemented',
+  replayPagePurges: 'implemented',
+  restoreArchivedSource: 'implemented',
+  writeReasonPurgeTombstones: 'implemented',
+  expireCapturedFacts: 'implemented',
+  insertImpactLogRow: 'implemented',
+  reattributeSessionFacts: 'implemented',
+  rehomeEntityFacts: 'implemented',
+  replaceOpCheckpointAtVersion: 'implemented',
+  restoreOntologyFact: 'implemented',
+  retireSessionTakes: 'implemented',
+  deriveAccessReaders: 'implemented',
+  rewriteTimelineRow: 'implemented',
   // raw_sql
   withReservedConnection: 'raw_sql',
   executeRaw: 'raw_sql',
@@ -62,6 +75,8 @@ export const RUST_ENGINE_MEMBERS = {
   getPage: 'pages',
   readPageSnapshot: 'pages',
   readPageSnapshotsBatch: 'pages',
+  readPageTwinCandidates: 'pages',
+  readPageTwinMeta: 'pages',
   putPage: 'pages',
   findDuplicatePage: 'pages',
   findDuplicatePages: 'pages',
@@ -108,9 +123,18 @@ export const RUST_ENGINE_MEMBERS = {
   // sources
   getSource: 'sources',
   listSourceLocalPaths: 'sources',
+  listCapacityCounters: 'persistence_journal',
   listLocalPathSources: 'sources',
+  holdPageEmbedding: 'sources',
+  insertSource: 'sources',
+  lockSourceForUpdate: 'sources',
+  readPageSizeRows: 'sources',
+
   listSourceRoutingRows: 'sources',
   countDefaultSourceSplit: 'sources',
+  listImportOriginDirs: 'sources',
+  sampleImportedDirSlugs: 'sources',
+  sampleDefaultHashTwinSlugs: 'sources',
   readSourceRow: 'sources',
   listSourceRecords: 'sources',
   listActiveSourceConfigs: 'sources',
@@ -166,6 +190,7 @@ export const RUST_ENGINE_MEMBERS = {
   getChunks: 'chunks',
   getChunkPage: 'chunks',
   getChunkWindows: 'chunks',
+  readSegmentRegions: 'chunks',
   countChunklessPagesWithContent: 'chunks',
   listChunklessPagesWithContent: 'chunks',
   deleteChunks: 'chunks',
@@ -283,6 +308,7 @@ export const RUST_ENGINE_MEMBERS = {
   getRecentSalience: 'salience',
   // health
   countOnboardSignal: 'health',
+  countBrainLivePages: 'health',
   getStats: 'health',
   getHealth: 'health',
   listEnrichCandidates: 'health',
@@ -434,6 +460,7 @@ export const RUST_ENGINE_MEMBERS = {
   ...PAGES_MEMBERS,
   ...CONTENT_MEMBERS,
   ...FACTS_MEMBERS,
+  ...DOCTOR_MEMBERS,
   ...CYCLE_MEMBERS,
   ...PERSISTENCE_MEMBERS,
   ...ACCESS_MEMBERS,
@@ -442,4 +469,3 @@ export const RUST_ENGINE_MEMBERS = {
 } as const satisfies Record<keyof BrainEngine, MemberClass>;
 
 export type RustEngineMember = keyof typeof RUST_ENGINE_MEMBERS;
-

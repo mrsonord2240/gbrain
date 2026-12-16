@@ -80,6 +80,7 @@ connection, recording a marker sends a NOTIFY that starts the scan at once, so
 the periodic scan stretches to every 2 minutes; with `sync.on_commit` off the
 resident re-reads its source list every 5 minutes instead of every minute.
 
+- Bare `gbrain sync` (or `gbrain sync --json`) while live autopilot or a live managed Postgres resident notifier is active checks freshness, records a wanted marker and queues a single-flight sync job if behind, and exits immediately instead of blocking (pass `--foreground` to force an inline run).
 - gbrain sync trigger --source <id> [--json] records the request and answers
   queued (a job was queued; stdout keeps job_id=N), coalesced (a job for the
   source is already waiting or running), nudged (a running gbrain serve on

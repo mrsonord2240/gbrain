@@ -16,7 +16,6 @@ store keeps (`src/core/rust-engine/store-members/repair-bookkeeping.ts`).
 | `deleteOrphanBinding(binding)` | deletes the binding when it is still an orphan | `false`: no binding is an orphan |
 | `readLoopFactState(loopId, { lock })` | the loop, its commitment fact and whether another open loop holds the fact; `lock` adds `FOR UPDATE` | `facts::loops` `read_loop_fact_state`; `lock` is moot, as the store serializes writes |
 | `expireSourceFactNow(factId, sourceId)` | expires one unexpired fact of the source now | `facts::loops` `expire_source_fact_now` (`rust/docs/store/facts.md`, "Open loops") |
-| `listConnectorSources({ lock })` | every source whose `config.kind` is a connector kind; `lock` share-locks them in id order | `listSourceRecords` filtered on the connector kinds, with `readSourceIncarnation`; `lock` sorts by id |
 | `listOrphanConnectorCheckpoints(loadable, bounds, limit)` | the orphan predicate below, by op then fingerprint | `persistence::connector_orphans` |
 | `countConnectorCheckpointsKeyed(keys)` | checkpoint rows keyed by one of the keys (retry rows by `checkpointKey`) | `persistence::connector_orphans` |
 | `deleteOrphanConnectorCheckpoint(row, loadable, bounds)` | deletes the row when its stamp is unchanged and it is still an orphan | `persistence::connector_orphans` |
@@ -59,17 +58,6 @@ What still runs through `executeRaw` and so refuses on a Rust brain: `migrateCon
 `gbrain repair managed-sync-orphans` (`src/core/persistence/managed-sync-orphans.ts`) and the
 failure-ledger prune read and retire the managed-sync `op_checkpoints` rows: `managed-sync` cursors,
 `managed-sync-pass` rows, `managed-sync-failure` rows and `managed-sync-manifest` rows.
-
-| Member | SQL engines | Rust brain |
-| --- | --- | --- |
-| `listManagedSyncOrphanRows(sourceIds)` | the cursors, failures, retired cursors and pass rows, each with the flags the classifier reads | the same predicates evaluated over `listOpCheckpointRecords`, `listSourceRecords`, `listSourceRequestRows` and the local writers |
-| `listArchivedSourceIds()` | ids of archived sources | `listSourceRecords` with `archived` |
-| `listManagedSyncFailureKeys(keys)` | the keys that have a `managed-sync-failure` row | `readOpCheckpointRecord` per key |
-| `applyManagedSyncRetireLimits()` | `synchronous_commit` on and a 2-second `lock_timeout`, for the transaction | no-op |
-| `retireManagedSyncPassSlugMode(target, lockId)` | drops `obligations.slug_mode` from the pass row while its refusal holds and no pass holds the drain lease | the same test; the lease is `readCycleLocks({ by: 'id' })`, the write `writeOpCheckpointRecord` |
-| `retireManagedSyncCursor(target, mode)` | deletes the unfinished cursor when its pending request is not live and the mode's re-check holds | the same test, then `deleteOpCheckpoint` |
-| `deleteManagedSyncFailureRow(key, retired)` | deletes the failure row while no cursor shares its key | the same test, then `deleteOpCheckpoint` |
-| `deleteManagedSyncManifest(runId)` | deletes the manifest while no cursor names the run | the same test, then `deleteOpCheckpoint` |
 
 `listSourceRequestRows(sourceId)` (`persistence::sync_orphan_reads`) lists one source's requests by
 sequence with the columns the predicates read; `recovery` is whether the request has a recovery
@@ -128,12 +116,8 @@ store keeps:
 | Member | Rust answer | Why |
 | --- | --- | --- |
 | `countPageChildOrphans(target)` | `countOrphanChunks()` for `content_chunks.page_id`, else 0 | `cascade::remove_page_rows` removes a page's tags, links, timeline and other child rows in the same write as the page |
-| `clearPageChildOrphans(target)` | 0; a typed refusal when chunk orphans exist | the store has no writer for chunk rows whose page is gone |
 | `probeTornPages()` | `{ count: 0, named: [] }` | a page body is one record; no page row can lose its body |
-| `listAccessReaderDrift`, `countAccessReaderDrift` | `[]`, 0 | the store keeps no stored-readers column; `facts/privacy.rs` derives the readers from the frontmatter at every read |
-| `deriveAccessReaders(pageId)` | `false` | as above: nothing to derive |
-| `readOriginIndexState()` | `present` | `pages::assert_origin_unclaimed` enforces one live page per origin (`keys::page_origin`) on every write path |
-| `listOriginTwinCounts(limit)` | `[]` | as above: no two live pages share an origin |
+| `deriveAccessReaders(pageId)` | `[]` (`rust-engine/store-members/track2-repair.ts`) | the store keeps no stored-readers column; `facts/privacy.rs` derives the readers from the frontmatter at every read |
 
 Both targets lists are checked on every arm: a target outside `PAGE_CHILD_FK_TARGETS` throws
 `not a page child column`. Pinned by `test/engine-parity/repair-page-reads.test.ts`.
@@ -168,7 +152,7 @@ empty `source_path` that SQL's `IS NOT NULL` keeps.
 | `listLegacyOriginPairs(sourceId, prefix, limit)` | each live page whose path is `prefix` plus another live page's path, by the legacy id then the other's (the SQL now orders under its `LIMIT`) |
 | `listLiveOriginPages(sourceId, paths)` | live pages recording any of `paths`, by id |
 | `countLiveFileBackedPages(sourceId, { nonBlank? })` | live pages recording a `source_path`; with `nonBlank`, one that is not empty after trimming spaces |
-| `listRepairScanPages(sourceId, q)` | the page rows the ghost-pages and legacy-twins scans read, by id: `{ afterId, limit }` live pages after an id, `legacy: true` only those with a blank origin and no `database_only_reason`; `{ slugs }` live pages at the slugs with a non-blank origin; `{ ids }` pages in any state, with `deleted` set. Each row carries the revision, content hash, origin, the revision's write request id and `updated_ms` |
+| `listRepairScanPages(sourceId, q)` | the page rows the ghost-pages and legacy-twins scans read (no TypeScript calls it yet; both still read through `executeRaw`), by id: `{ afterId, limit }` live pages after an id, `legacy: true` only those with a blank origin and no `database_only_reason`; `{ slugs }` live pages at the slugs with a non-blank origin; `{ ids }` pages in any state, with `deleted` set. Each row carries the revision, content hash, origin, the revision's write request id and `updated_ms` |
 | `listTwinMergeLosers(survivorId, twinId)` | what merging the twin into the survivor would land on: each moving link and link transition (an endpoint or origin on the twin, not an edge between the two) whose key, with the twin mapped to the survivor, another row already holds (a moving row only when its id is lower), with whether every such row says the same thing; each twin timeline entry whose date, summary and source the survivor holds with another detail; each twin raw-data source the survivor holds with other data. Ids ascend; raw sources sort in byte order |
 | `listFileTombstones(sourceId, { before, limit })` | the tombstones `gbrain repair uncommitted-deletions` reads: soft-deleted pages recording a `source_path` that is not empty after trimming spaces, below page id `before` (all when null), by id descending, at most `limit`. `deleted_at` is ISO 8601 cut to milliseconds, as the SQL engines' `Date` is. `by_sync` is the SQL's `syncDeleteOrigin`: the page's `sync-delete-tombstone` record names its current `deleted_at` (a record time that does not parse is refused, as the SQL's cast refuses it), or a committed, uncompacted `managed_sync_delete` receipt of the same page and slug completed at or after it |
 
@@ -188,15 +172,44 @@ as the SQL filters its rows (`repair_fence_scans.rs`).
 A segmented page has no compiled truth on any engine, so an atom whose source page is segmented
 counts as `origin_unread` everywhere.
 
-On Rust, the origin-twins plan always takes its no-owner path, because the worktree binding is not
-served yet, and its apply finds `pages_live_origin_key` present. So the kind previews and applies.
+The origin-twins repair does not run on a Rust brain yet. `gbrain repair origin-twins` (`src/core/repair/origin-twins.ts`)
+plans and applies through `executeRaw`, and the twin merge it calls (`mergeTwinInto`,
+`src/core/persistence/twin-merge.ts`, shared with the legacy-twins and moved-pages repairs) also runs raw SQL; this
+engine refuses `executeRaw`. No TypeScript calls the typed members below, and no engine-parity test covers the Rust twin
+merge. On the store side, `pages_live_origin_key` is always present, so a live origin has at most one page and a twin
+group is a pair of spellings of one file (case, or a legacy scope prefix).
+
+The store has a typed member for each statement of the merge: the four fact rekey members (`listRekeyLosers`,
+`repointSupersededToKept`, `clearOntologySlots`, `deleteRekeyLosers`), the claimant and revision reads (`listOriginClaimants`,
+`listRepairScanPages`, both described in this file), and these moves:
+
+| JS member | Store fn (`repair_twin_merge.rs`) | Mirrors |
+| --- | --- | --- |
+| `movePageVersions(fromPageId, toPageId)` | `move_page_versions` (`repair_versions.rs`) | each version re-keyed under the survivor; a missing survivor refused as the foreign key does; the ids in id order |
+| `moveTwinRelationships({ twinId, survivorId })` | `move_twin_relationships` | the twin's link and transition keys, the colliding rows dropped (the `listTwinMergeLosers` link and transition losers), the rest re-pointed `from`, `to` and `origin` onto the survivor except the rows between the pair, then the survivor's keys. Links go through `delete_link` / `put_link` (the four link keys), transitions through `delete_transition` / `put_moved_transition` (their key holds the relationship). Keys come back in key order (links, then transitions), the moved link ids in id order |
+| `moveTwinPageChildren({ twinId, survivorId, sourceId, twinSlug, survivorSlug })` | `move_twin_page_children` | in statement order: timeline rows and events (`timeline_queries/twin_move.rs`: repeats of the survivor's `(date, summary, source)` dropped, rows moved through `put_entry` so the stamps, the dedup key and the event index follow, repeated event dates dropped, the rest re-pointed at the survivor as event page, `G` recomputed), raw data of a source the survivor lacks (`move_raw_data`), the survivor's import-owned tag claimed `added` when the twin's was, files re-attached with the survivor's slug (`move_files`), page aliases the survivor does not repeat (`move_twin_page_aliases`; a repeated row stays on the twin, unlike the rename's move), then the `added` or unclaimed tags the survivor lacks, which advance both pages' revisions as the tag trigger does. The moved tags come back in the twin's tag order (Postgres' order is unspecified) |
+| `moveTwinFacts(sourceId, twinSlug, survivorSlug)` | `move_twin_facts` | the source's facts about the twin slug that another page (or none) asserts take the survivor slug, each through `write_fact`; the ids in id order |
+| `listOriginClaimants({ sourceId, ids, policy })` | `list_origin_claimants` (`repair_scans.rs`) | the verdict inputs of the live pages with these ids, by id: `md5(compiled_truth) \|\| md5(timeline)` (null for a segmented body), `frontmatter ->> 'id'`, the trust tier (`unknown` when unstamped), `private` (the no-caller page policy of `privatePagesFilterFragment('p')` keeps the page, judged by `page_hidden_with` from the policy flags the member sends, as `readLinkRelationshipEvidence` does), and `restricted` (a fact withdrawal, or a purge of either visibility, keyed to the slug) |
+| `recordRenameAlias(sourceId, oldSlug, newSlug)` | `record_rename_alias` (`aliases.rs`) | the rename history and slug alias statements of `updateSlug`, for a caller that moved or merged the page itself; the same slug records nothing |
+
+The twin and its survivor being one page refuses with `invalid_argument`; a page id that is not a page id
+names no page; a survivor page that does not exist refuses as the foreign key does, with nothing written.
+The history half of `recordRenameAlias` (`slug_rename_history`) has no typed read on the SQL engines, so the
+parity case compares the alias half and the cargo test `record_rename_alias_records_the_history_and_aliases_without_moving_a_page`
+pins the history. The cargo tests in `tests/repair_twin_merge.rs` pin the indexes the moves keep.
 The safe-chunks apply re-seals chunks, a B6 writer. Pinned by
 `test/engine-parity/repair-page-scans.test.ts` and the store tests
 `scans_answer_what_the_sql_filters` and `repair_scan_pages_answer_each_query_shape`.
 
 The ghost-pages and legacy-twins plans stop off the owner host until the worktree binding is
-served. With a binding, ghost-pages previews and applies on Rust; legacy-twins finds its pairs and
-then reads `twinMergeConflicts` (`persistence/twin-merge.ts`), which still runs raw SQL.
+served (see "Kinds that need the owner host"). Past that gate, legacy-twins does not run on Rust
+yet: its scan (`scanLegacyTwins`) and apply recheck (`pairNow`) in `src/core/repair/legacy-twins.ts`,
+and the merge it calls (`twinMergeConflicts` and `mergeTwinInto` in `src/core/persistence/twin-merge.ts`),
+read and write through `executeRaw`, which this engine refuses with `engine_capability_missing`
+(`raw_sql`). The ghost-pages apply stops at its `ghostFileBacked` raw read of `pages` when the
+import record names another revision. The typed members `listRepairScanPages` and
+`listTwinMergeLosers` answer these statements, but no TypeScript calls them yet, and no
+engine-parity test covers either kind on Rust.
 
 ## Repair plan scans
 
@@ -210,15 +223,15 @@ page, manifest and checkpoint records and filters them as the SQL's `WHERE` does
 | `listPagesByOriginPath(sourceId)` | live pages recording a `source_path`, with the first 400 characters of compiled truth (null when the page stores none inline), by slug in byte order |
 | `countSegmentedOriginPages(sourceIds)` | live pages recording a `source_path` whose `body_storage` is `segmented` |
 | `listSegmentedPageSlugs(sourceId)` | the slugs of the source's live pages whose `body_storage` is `segmented`, file-backed or not, in byte order (the `segmented-mirror` preview walk) |
-| `listUntiledSegmentedPages({ sourceIds, slugs, limit })` | live segmented pages of unarchived sources whose live generation's published rows, by seq, leave a gap or do not sum to `body_bytes` (a NULL `body_bytes` counts only a gap), by source then slug, at most `limit` (default 1000) |
+| `listUntiledSegmentedPages({ sourceIds, slugs, limit })` | SQL engines list live segmented pages of unarchived sources whose live generation's published rows, by seq, leave a gap or do not sum to `body_bytes` (a NULL `body_bytes` counts only a gap), by source then slug, at most `limit` (default 1000). Rust refuses with `engine_capability_missing`: malformed segmented generations cannot be published through its adapter boundary. |
 | `listSourceHoldRecords(op, { sourceIds, runId })` | the first record of each `op` checkpoint whose `source_id` and `incarnation` name an existing source's current incarnation, narrowed by source and `run_id`, by source then fingerprint in byte order; `mirror_read_only` is the source's `config.mirror_read_only` |
 
 `readGitSourceHolds` marks a read-only mirror's records `read_only_checkout` over the listing, and
 the provenance plan filters the listing to its pages' slugs and ids. The listing now sorts in byte
-order on every engine (it used the database collation). No Rust write publishes a body whose rows
-do not tile it, so on Rust the untiled list is empty and the segmented-tiling plan never reaches its
-per-page file and stored-field reads. Pinned by `test/engine-parity/repair-plan-scans.test.ts` and
-the store test `repair_plan_scans`, which builds the damage directly.
+order on every engine (it used the database collation). The Rust adapter does not turn its publication
+invariant into an empty scan or a successful preview: it refuses the untiled scan before the plan reaches
+per-page file and stored-field reads. Pinned by `test/engine-parity/untiled-scan-direct.test.ts`; the native
+store test `repair_plan_scans` builds malformed damage directly.
 
 ### Attribution backfill
 
@@ -302,10 +315,13 @@ applies it as one store write (`persistence/git_holds.rs`).
 | Member | Store answer |
 | --- | --- |
 | `requestGitHoldRetry(sourceId, incarnation, paths, requestedAt)` | the retry request's `paths` as the union of its paths and `paths`, once each in byte order, stamped `requestedAt` |
+| `recordSyncConversion(sourceId, incarnation, conversion)` | the source incarnation's conversion log (`sync-conversions`) with `conversion` first and the newest `SYNC_CONVERSION_KEEP` kept; the first write stores `{ source_id, incarnation, conversions }`, a later one keeps the record's other keys (SQL in `src/core/engine-sql/sync-hold-store.ts`, store write in `persistence/sync_conversions.rs`) |
 
 Retry paths keep byte order on every engine (an update used the database collation), and
-`requested_at` is the caller's ISO time. Pinned by `test/engine-parity/git-holds.test.ts` and the
-store test `git_holds`.
+`requested_at` is the caller's ISO time. The conversion write applies the statement's jsonb `||`
+to the stored record and writes it in jsonb key order, so the record reads back byte for byte as
+on PGLite and Postgres; `converted_at` is the caller's ISO time. Pinned by
+`test/engine-parity/git-holds.test.ts` and the store tests `git_holds` and `sync_conversions`.
 
 ## Repair busy set
 
@@ -420,8 +436,9 @@ it: the attribution falls back to the host principal when no writer is registere
 `ghost-pages`, `legacy-twins` and `rows-behind` read the source's worktree binding first. With no
 binding, the three engines give the same answer: the first two refuse `not_owner_host`, and
 `rows-behind` previews no rows. The binding is a `persistence_journal` record, which a Rust brain
-does not serve yet, so their owner-host path waits for the batch that serves it. Pinned by
-`test/engine-parity/repair-owner-kinds.test.ts`.
+does not serve yet, so their owner-host path waits for the batch that serves it. No engine-parity
+test pins the Rust answer yet; the SQL engines' refusals are pinned by
+`test/ghost-pages-6696.test.ts` and `test/repair-legacy-twins-6885.test.ts`.
 
 ### Where each owner-host apply stops on Rust
 
@@ -447,8 +464,9 @@ the owner-host gate refuses first: `claimWorktree` stops at `persistence/ownersh
 
 ### Applies moved to a later batch
 
-These B3 kinds preview on Rust in B3, with the same output as PGLite and Postgres; their apply stays
-a typed refusal until the batch that owns the writer serves it. No batch adds a second writer.
+The apply work for these B3 kinds stays assigned to the later writer batches below. Preview support must be checked
+separately: `segmented-tiling` reaches `listUntiledSegmentedPages`, which now refuses on Rust with
+`engine_capability_missing`, rather than reporting an empty scan or a PGLite-equivalent preview. No batch adds a second writer.
 
 - `segmented-tiling` (segmented-body publish) -> B6
 - `safe-chunks` (chunk reseal) -> B6

@@ -318,6 +318,7 @@ export function renderThreadPage(thread: GmailThreadData, owner?: SpeakerOwnerSt
     `participants: ${yamlList([...participants].sort())}`,
     `senders: ${yamlList([...senders].sort())}`,
     `labels: ${yamlList([...new Set(thread.messages.flatMap((m) => m.labelIds))].sort())}`,
+    ...(thread.messages.some((m) => m.bodyTruncated || m.omitted) ? ['thread_incomplete: true'] : []),
     ...(signature ? [`noise: signature-request`] : []),
   ];
   if (owner) {
@@ -374,7 +375,7 @@ export function calendarRelPath(ev: CalendarEventData): string {
 }
 
 /** Cancelled instances return null (and the caller reconciles deletions). */
-export function renderCalendarEventPage(ev: CalendarEventData): RenderedPage | null {
+export function renderCalendarEventPage(ev: CalendarEventData, opts?: { includeEventDate?: boolean }): RenderedPage | null {
   if (ev.status === 'cancelled') return null;
   const attendees = ev.attendees.filter((a) => a.email.length > 0);
   const fm: string[] = [
@@ -385,6 +386,7 @@ export function renderCalendarEventPage(ev: CalendarEventData): RenderedPage | n
     `account: ${yamlStr(ev.account)}`,
     `start: ${yamlStr(ev.startIso)}`,
     `end: ${yamlStr(ev.endIso)}`,
+    ...(opts?.includeEventDate !== false && /^\d{4}-\d{2}-\d{2}/.test(ev.startIso) ? [`event_date: ${yamlStr(ev.startIso.slice(0, 10))}`] : []),
     `all_day: ${ev.allDay}`,
     `organizer: ${yamlStr(ev.organizer ?? '')}`,
     `attendees: ${yamlList(attendees.map((a) => a.email))}`,
