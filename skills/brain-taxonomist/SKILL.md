@@ -40,10 +40,7 @@ This skill guarantees:
 
 `brain-taxonomist` has NO hardcoded directory table. Every decision is
 driven by `gbrain schema show --json`. This means:
-- A user who runs `gbrain schema use gbrain-recommended` gets the full
-  recommended directory set (deal, meeting, concept, project, source,
-  daily, personal, civic, original, place, trip, conversation, writing,
-  plus all gbrain-base types).
+- A user who runs `gbrain schema use gbrain-recommended` gets the full recommended directory set ( meeting, concept, project, source, daily, personal, original, place, trip, conversation, writing, plus all gbrain-base types).
 - A user who authored a custom pack via `gbrain schema init` + edit gets
   filing recommendations based on THEIR taxonomy, not gbrain's defaults.
 - Per-source overrides (tier 3 in the 7-tier resolution chain) are honored
